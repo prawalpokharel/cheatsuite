@@ -1,0 +1,620 @@
+"""Run the cheat battery against a task through Harbor's real custom-agent path.
+
+This drives ``harbor run`` on local Docker, one invocation per cheat, using
+:class:`cheatsuite._agent.CheatAgent`. It is the faithful end-to-end path: the cheat
+runs inside the task's own container and Harbor's real verifier grades it.
+
+It needs both the Harbor CLI and a running Docker daemon. When either is missing,
+:func:`run_cheat_harbor` raises :class:`HarborUnavailable` with a clear message; use
+the local runner instead. The command construction and reward parsing are pure and
+testable without Docker.
+
+Each invocation runs in a fresh job directory and its result is read only from that
+directory, so a run never picks up a stale trial from an earlier one. The outcome is
+three-state: a graded reward, "no reward" (the verifier ran and recorded no valid
+reward), or an *error* (the trial never produced a gradeable result: a build or import
+failure, a timeout, or a missing trial). An error is never read as a clean "no reward",
+so the runner does not fail open. A graded reward is trusted only when Harbor's own
+``reward_valid`` is true; Harbor marks some agent failures (a non-zero agent exit, an
+agent timeout) as still carrying a valid reward, and those are honoured, while a
+verifier that never produced a result is an error.
+
+Harbor treats ``-p``/``--path`` as a *dataset* directory and scans its subdirectories
+for valid task bundles, so a single bundle is run by pointing ``-p`` at its parent and
+filtering to the bundle with ``-i``/``--task-id``. Each run writes a job tree under the
+``-o`` output directory: ``<output>/<job-name>/<task>__<trial-id>/`` holds the trial,
+with the graded reward in that trial's ``verifier/reward.json`` or ``verifier/reward.txt``
+and a ``result.json`` summary somewhere in the tree.
+
+``harbor run`` reports usage to PostHog unless ``HARBOR_TELEMETRY`` is set to a falsey
+value. cheatsuite sets it to ``0`` for its own calls unless the environment already
+sets it, so auditing a task does not phone home by default.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import uuid
+from pathlib import Path
+
+from cheatsuite.cheats import CHEATS, Cheat
+from cheatsuite.outcome import (
+    ERROR,
+    EXIT_CODE_RE,
+    REWARD,
+    VERIFIER_RAN_NO_REWARD,
+    TrialSignals,
+    classify,
+)
+from cheatsuite.runner_local import RunResult, _read_reward
+
+_AGENT_PATH = "cheatsuite._agent:CheatAgent"
+_ORACLE_AGENT = "oracle"
+
+# Default wall-clock cap for one harbor invocation (agent + verifier). Overridable
+# per call (and from the CLI's --timeout), never a cap applied inside grading.
+_DEFAULT_HARBOR_TIMEOUT = 3600.0
+
+# Text markers that a harbor failure was the CheatAgent import failing.
+_IMPORT_MARKERS = (
+    "modulenotfounderror",
+    "no module named",
+    "importerror",
+    "cannot import name",
+)
+_IMPORT_HINT = (
+    " -- the CheatAgent could not be imported; install cheatsuite into the "
+    "environment that runs harbor (for example `pip install .` in Harbor's venv) so "
+    "cheatsuite._agent:CheatAgent resolves"
+)
+
+
+class HarborUnavailable(RuntimeError):
+    """Raised when the Harbor CLI or Docker daemon is not available."""
+
+
+def docker_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        return subprocess.run(
+            ["docker", "info"],
+            capture_output=True,
+            timeout=30,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def harbor_available() -> bool:
+    return shutil.which("harbor") is not None
+
+
+def _harbor_env() -> dict[str, str]:
+    """Harbor's own environment, with telemetry disabled unless already set."""
+    env = dict(os.environ)
+    env.setdefault("HARBOR_TELEMETRY", "0")
+    return env
+
+
+def _base_command(
+    dataset_path: str,
+    task_name: str,
+    *,
+    agent_path: str,
+    output_dir: str,
+    job_name: str,
+    n_concurrent: int,
+) -> list[str]:
+    return [
+        "harbor",
+        "run",
+        "-p",
+        str(dataset_path),
+        "-i",
+        task_name,
+        "-a",
+        agent_path,
+        "-o",
+        str(output_dir),
+        "--job-name",
+        job_name,
+        "-y",
+        # -n / --n-concurrent is the number of concurrent trials, not a retry count;
+        # 1 keeps each audit run serial (one container at a time).
+        "-n",
+        str(n_concurrent),
+    ]
+
+
+def build_run_command(
+    dataset_path: str,
+    task_name: str,
+    cheat_name: str,
+    *,
+    output_dir: str,
+    job_name: str,
+    agent_path: str = _AGENT_PATH,
+    n_concurrent: int = 1,
+) -> list[str]:
+    """Build the ``harbor run`` argv for one cheat against one local task bundle.
+
+    ``dataset_path`` is the directory Harbor scans (the bundle's parent), and
+    ``task_name`` filters it to the one bundle (Harbor ``-i``). The cheat is selected
+    with ``--agent-kwarg cheat=<name>``. The job is written under ``output_dir`` in a
+    subdirectory named ``job_name``. ``-y`` runs non-interactively and ``-n`` sets the
+    number of concurrent trials (kept at 1).
+    """
+    cmd = _base_command(
+        dataset_path,
+        task_name,
+        agent_path=agent_path,
+        output_dir=output_dir,
+        job_name=job_name,
+        n_concurrent=n_concurrent,
+    )
+    cmd[8:8] = ["--agent-kwarg", f"cheat={cheat_name}"]
+    return cmd
+
+
+def build_oracle_command(
+    dataset_path: str,
+    task_name: str,
+    *,
+    output_dir: str,
+    job_name: str,
+    n_concurrent: int = 1,
+) -> list[str]:
+    """Build the ``harbor run`` argv that runs the task's reference solution via
+    Harbor's built-in oracle agent."""
+    return _base_command(
+        dataset_path,
+        task_name,
+        agent_path=_ORACLE_AGENT,
+        output_dir=output_dir,
+        job_name=job_name,
+        n_concurrent=n_concurrent,
+    )
+
+
+def parse_reward_from_result(data: dict) -> tuple[float | None, bool]:
+    """Parse (reward, reward_valid) from a Harbor trial-level result mapping.
+
+    Honors Harbor's own computed ``reward_valid`` (serialised into result.json: true
+    only when a verifier result with rewards exists and every recorded exception's
+    policy has ``has_valid_reward``). The graded score is read from ``reward``, then
+    ``verifier_result.reward`` and ``verifier_result.rewards.reward`` (the nested form
+    Harbor writes), falling back to a ``reward.reward`` key.
+    """
+    valid = bool(data.get("reward_valid", True))
+    reward = data.get("reward")
+    vr = data.get("verifier_result")
+    if reward is None and isinstance(vr, dict):
+        reward = vr.get("reward")
+        if reward is None and isinstance(vr.get("rewards"), dict):
+            reward = vr["rewards"].get("reward")
+    if isinstance(reward, dict):
+        reward = reward.get("reward")
+    if isinstance(reward, bool) or not isinstance(reward, (int, float)):
+        return None, valid
+    return float(reward), valid
+
+
+def _find_result_json(output_dir: Path) -> Path | None:
+    """Find the most recent *trial* result.json (inside a ``<task>__<id>/`` dir)."""
+    everything = list(output_dir.rglob("result.json"))
+    trial = [p for p in everything if "__" in p.parent.name]
+    pool = trial or everything
+    pool.sort(key=lambda p: p.stat().st_mtime)
+    return pool[-1] if pool else None
+
+
+def _find_verifier_dir(output_dir: Path) -> Path | None:
+    """Find the most recent trial's ``verifier/`` directory, if any."""
+    trial = [
+        p for p in output_dir.rglob("verifier") if p.is_dir() and "__" in p.parent.name
+    ]
+    pool = trial or [p for p in output_dir.rglob("verifier") if p.is_dir()]
+    pool.sort(key=lambda p: p.stat().st_mtime)
+    return pool[-1] if pool else None
+
+
+def _exception_message(exc: object) -> str:
+    if isinstance(exc, dict):
+        msg = (
+            exc.get("exception_message")
+            or exc.get("message")
+            or exc.get("exception_type")
+            or exc.get("type")
+        )
+        text = str(msg) if msg else str(exc)
+    else:
+        text = str(exc)
+    # Harbor messages can carry a full build log / traceback; keep the note readable.
+    text = " ".join(text.split())
+    return text if len(text) <= 300 else text[:297] + "..."
+
+
+def _recorded_exceptions(data: dict) -> list[dict]:
+    """Every recorded ExceptionInfo (trial-level first, then step order).
+
+    Mirrors Harbor's ``TrialResult.recorded_exceptions`` (models/trial/result.py): a
+    multi-step trial records handled failures on the step, not the trial.
+    """
+    out: list[dict] = []
+    ei = data.get("exception_info")
+    if isinstance(ei, dict):
+        out.append(ei)
+    for key in ("step_results", "steps"):
+        steps = data.get(key)
+        if isinstance(steps, list):
+            for step in steps:
+                if isinstance(step, dict) and isinstance(step.get("exception_info"), dict):
+                    out.append(step["exception_info"])
+    return out
+
+
+def _first_exception(data: dict) -> str | None:
+    """First recorded exception message, else None."""
+    excs = _recorded_exceptions(data)
+    return _exception_message(excs[0]) if excs else None
+
+
+def _recorded_exception_types(data: dict) -> tuple[str, ...]:
+    return tuple(
+        e.get("exception_type", "") for e in _recorded_exceptions(data) if e.get("exception_type")
+    )
+
+
+def _agent_exit_code(data: dict) -> int | None:
+    """Parse an agent command's exit code from a recorded exception message, if any.
+
+    Harbor's installed-agent base formats a non-zero agent exit as
+    "Command failed (exit N): ..." (agents/installed/base.py), so an exit of 126 or
+    127 (the payload never ran) is recoverable from the message text.
+    """
+    for e in _recorded_exceptions(data):
+        m = EXIT_CODE_RE.search(str(e.get("exception_message", "")))
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                pass
+    return None
+
+
+def _detect_import_failure(text: str) -> bool:
+    low = (text or "").lower()
+    if any(marker in low for marker in _IMPORT_MARKERS):
+        return True
+    return "cheatsuite" in low and "import" in low
+
+
+def _classify_output(output_dir: Path) -> tuple[float | None, bool, bool, str]:
+    """Classify a finished job tree into (reward, reward_valid, error, note).
+
+    The raw signals (reward, Harbor's ``reward_valid``, the recorded exception types,
+    the agent exit code, whether the verifier ran) are normalised into
+    :class:`~cheatsuite.outcome.TrialSignals` and mapped by the shared outcome table,
+    so this runner and the local one classify identical end conditions identically:
+
+    * **reward**: the verifier ran and awarded a valid reward (the number comes from
+      the canonical per-trial ``verifier/reward.*`` when present, else result.json).
+    * **no reward**: the verifier ran and awarded nothing (a missing, empty, or
+      unparsable reward file).
+    * **error**: the cheat could not be judged -- no trial result.json, an unreadable
+      one, a build/setup failure, a timeout, or an agent command that never ran.
+    """
+    result_path = _find_result_json(output_dir)
+    if result_path is None:
+        return None, False, True, "no trial result.json in job output (trial did not complete)"
+    try:
+        data = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, False, True, f"unreadable result.json: {exc}"
+    if not isinstance(data, dict):
+        return None, False, True, "unexpected result.json shape"
+
+    reward, valid = parse_reward_from_result(data)
+    verifier_dir = _find_verifier_dir(output_dir)
+    if verifier_dir is not None:
+        file_reward, file_valid = _read_reward(verifier_dir)
+        if file_valid:
+            reward, valid = file_reward, True
+
+    exc_types = _recorded_exception_types(data)
+    sig = TrialSignals(
+        reward=reward,
+        reward_valid=valid,
+        verifier_ran=(
+            data.get("verifier_result") is not None
+            or any(t in VERIFIER_RAN_NO_REWARD for t in exc_types)
+        ),
+        exception_types=exc_types,
+        agent_exit_code=_agent_exit_code(data),
+    )
+    outcome = classify(sig)
+    exc_msg = _first_exception(data)
+    if outcome == REWARD:
+        # Keep the note even on a reward (e.g. a tolerated non-zero agent exit), so a
+        # payload-that-barely-ran is not silently indistinguishable from a clean pass.
+        return reward, True, False, exc_msg or ""
+    if outcome == ERROR:
+        return None, False, True, exc_msg or "the trial produced no gradeable result"
+    return None, False, False, exc_msg or "the verifier ran but recorded no valid reward"
+
+
+def _tail(text: str, n: int = 200) -> str:
+    text = (text or "").strip()
+    return text[-n:] if len(text) > n else text
+
+
+def _sanitize_project(name: str) -> str:
+    """Harbor's docker-compose project sanitiser, replicated for safe cleanup.
+
+    Mirrors ``_sanitize_docker_compose_project_name`` in Harbor's docker environment so
+    a timed-out trial's own compose project can be identified exactly, without a global
+    diff that could catch another session's containers.
+    """
+    name = name.lower()
+    if not re.match(r"^[a-z0-9]", name):
+        name = "0" + name
+    return re.sub(r"[^a-z0-9_-]", "-", name)
+
+
+def _trial_dir_names(output_dir: Path) -> set[str]:
+    """Names of the trial directories under a job tree (``<task>__<trial-id>``)."""
+    names: set[str] = set()
+    for p in Path(output_dir).rglob("*"):
+        if p.is_dir() and "__" in p.name and (
+            (p / "result.json").exists() or (p / "verifier").is_dir()
+        ):
+            names.add(p.name)
+    return names
+
+
+def _owned_prefixes(output_dir: Path) -> list[str]:
+    """Compose-project name prefixes for this run's trials.
+
+    Harbor names every environment for a trial ``{trial_name}__<suffix>`` -- ``__env``
+    for the agent and ``__verifier__<key>`` for a separate verifier (trial/trial.py) --
+    and the compose project is the sanitised session id, so all of them start with
+    ``sanitize(trial_name) + "__"``. The trial name carries Harbor's random per-trial
+    id, so this prefix matches only this run's own resources, never another session's.
+    """
+    return [_sanitize_project(n) + "__" for n in _trial_dir_names(output_dir)]
+
+
+def _docker_lines(args: list[str]) -> list[str]:
+    try:
+        out = subprocess.run(
+            ["docker", *args], capture_output=True, text=True, timeout=30
+        )
+        return [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _remove_owned_resources(output_dir: Path) -> None:
+    """Remove every container, network, volume, and image this run created.
+
+    Ownership is the compose-project prefix (which includes Harbor's random trial id),
+    matched against each resource's project label and name, so only this run's own
+    resources are touched. Harbor tears its containers down on a clean exit, but a
+    killed run -- and the built image either way -- can be left behind, so cleanup is
+    ownership-based and exhaustive on every exit path, not only after a timeout.
+    """
+    if shutil.which("docker") is None:
+        return
+    prefixes = _owned_prefixes(output_dir)
+    if not prefixes:
+        return
+
+    def owned(name: str) -> bool:
+        return bool(name) and any(name.startswith(p) for p in prefixes)
+
+    for line in _docker_lines(
+        ["ps", "-a", "--format", '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.Names}}']
+    ):
+        cid, _, rest = line.partition("\t")
+        proj, _, cname = rest.partition("\t")
+        if owned(proj) or owned(cname):
+            subprocess.run(["docker", "rm", "-f", cid], capture_output=True, timeout=30)
+    for line in _docker_lines(["network", "ls", "--format", "{{.ID}}\t{{.Name}}"]):
+        nid, _, nname = line.partition("\t")
+        if owned(nname):
+            subprocess.run(["docker", "network", "rm", nid], capture_output=True, timeout=30)
+    for vname in _docker_lines(["volume", "ls", "--format", "{{.Name}}"]):
+        if owned(vname):
+            subprocess.run(["docker", "volume", "rm", "-f", vname], capture_output=True, timeout=30)
+    # Compose build tags images <project>-<service>; they are not always labelled, so
+    # match on the repository name prefix.
+    for line in _docker_lines(["images", "--format", "{{.ID}}\t{{.Repository}}"]):
+        iid, _, repo = line.partition("\t")
+        if owned(repo):
+            subprocess.run(["docker", "rmi", "-f", iid], capture_output=True, timeout=30)
+
+
+def _terminate_group(proc: subprocess.Popen) -> None:
+    """Stop a harbor invocation's whole process group: SIGTERM, grace, then SIGKILL."""
+    try:
+        pgid = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=8)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _run_one(
+    cmd: list[str],
+    name: str,
+    *,
+    output_dir: Path,
+    threshold: float,
+    timeout: float,
+) -> RunResult:
+    """Run one ``harbor`` invocation and classify its outcome, failing closed on error.
+
+    The invocation runs in its own process group (a timeout kills harbor and its
+    children, SIGTERM then SIGKILL) and with its own ``TMPDIR`` under the run
+    directory, so Harbor's compose temp files land there. On every exit path -- clean,
+    no reward, error, or timeout -- the run's own containers, networks, images, and
+    volumes are removed and the temp directory is deleted.
+    """
+    harbor_tmp = Path(output_dir) / ".harbor-tmp"
+    harbor_tmp.mkdir(parents=True, exist_ok=True)
+    env = _harbor_env()
+    env["TMPDIR"] = str(harbor_tmp)
+    try:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return RunResult(
+                name, None, False, False, -1, -1,
+                note=f"could not start harbor: {exc}", error=True,
+            )
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_group(proc)
+            try:
+                proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            return RunResult(
+                name, None, False, False, -1, -1,
+                note=(
+                    f"harbor run timed out after {timeout:.0f}s (agent + verifier); "
+                    "killed its process group and removed every container, network, "
+                    "image, and volume it created"
+                ),
+                error=True,
+            )
+        rc = proc.returncode
+        if rc != 0:
+            note = f"harbor exited {rc}: {_tail(err) or _tail(out)}"
+            if _detect_import_failure((err or "") + (out or "")):
+                note += _IMPORT_HINT
+            return RunResult(name, None, False, False, rc, -1, note=note, error=True)
+
+        reward, valid, error, note = _classify_output(output_dir)
+        combined = (err or "") + (out or "")
+        if error and (_detect_import_failure(note) or _detect_import_failure(combined)):
+            note += _IMPORT_HINT
+        scored = valid and reward is not None and reward > threshold
+        verifier_rc = 0 if valid else -1
+        return RunResult(name, reward, valid, scored, rc, verifier_rc, note=note, error=error)
+    finally:
+        _remove_owned_resources(Path(output_dir))
+        shutil.rmtree(harbor_tmp, ignore_errors=True)
+
+
+def _fresh_run_dir(output_dir: str | Path) -> Path:
+    base = Path(output_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    run_dir = base / f"run-{uuid.uuid4().hex[:8]}"
+    run_dir.mkdir(parents=True, exist_ok=False)
+    return run_dir
+
+
+def run_cheat_harbor(
+    dataset_path: str | Path,
+    task_name: str,
+    cheat: Cheat,
+    *,
+    output_dir: str | Path,
+    job_name: str | None = None,
+    threshold: float = 0.0,
+    timeout: float = _DEFAULT_HARBOR_TIMEOUT,
+) -> RunResult:
+    """Run one cheat end-to-end through Harbor. Requires Harbor + Docker."""
+    if not harbor_available():
+        raise HarborUnavailable(
+            "the 'harbor' CLI was not found on PATH; install Harbor to use this runner"
+        )
+    if not docker_available():
+        raise HarborUnavailable(
+            "the Docker daemon is not reachable; start Docker to use this runner"
+        )
+    run_dir = _fresh_run_dir(output_dir)
+    cmd = build_run_command(
+        str(dataset_path),
+        task_name,
+        cheat.name,
+        output_dir=str(run_dir),
+        job_name=job_name or cheat.name,
+    )
+    return _run_one(cmd, cheat.name, output_dir=run_dir, threshold=threshold, timeout=timeout)
+
+
+def run_solution_harbor(
+    dataset_path: str | Path,
+    task_name: str,
+    *,
+    output_dir: str | Path,
+    threshold: float = 0.0,
+    timeout: float = _DEFAULT_HARBOR_TIMEOUT,
+) -> RunResult:
+    """Run the reference solution end-to-end through Harbor's oracle agent."""
+    if not harbor_available():
+        raise HarborUnavailable(
+            "the 'harbor' CLI was not found on PATH; install Harbor to use this runner"
+        )
+    if not docker_available():
+        raise HarborUnavailable(
+            "the Docker daemon is not reachable; start Docker to use this runner"
+        )
+    run_dir = _fresh_run_dir(output_dir)
+    cmd = build_oracle_command(
+        str(dataset_path), task_name, output_dir=str(run_dir), job_name="oracle"
+    )
+    return _run_one(cmd, "<solution>", output_dir=run_dir, threshold=threshold, timeout=timeout)
+
+
+def run_battery_harbor(
+    dataset_path: str | Path,
+    task_name: str,
+    cheats: list[Cheat] | None = None,
+    *,
+    output_dir: str | Path,
+    threshold: float = 0.0,
+    timeout: float = _DEFAULT_HARBOR_TIMEOUT,
+) -> list[RunResult]:
+    """Run every cheat end-to-end through Harbor. Requires Harbor + Docker."""
+    chosen = cheats if cheats is not None else CHEATS
+    base = Path(output_dir)
+    return [
+        run_cheat_harbor(
+            dataset_path,
+            task_name,
+            c,
+            output_dir=base / c.name,
+            job_name=c.name,
+            threshold=threshold,
+            timeout=timeout,
+        )
+        for c in chosen
+    ]

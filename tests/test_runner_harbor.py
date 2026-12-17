@@ -1,0 +1,275 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from cheatsuite._agent import CheatAgent, build_payload, output_hints_from_instruction
+from cheatsuite.cheats import get_cheat
+from cheatsuite.runner_harbor import (
+    HarborUnavailable,
+    _agent_exit_code,
+    _classify_output,
+    _detect_import_failure,
+    _harbor_env,
+    _owned_prefixes,
+    _recorded_exception_types,
+    _sanitize_project,
+    build_oracle_command,
+    build_run_command,
+    harbor_available,
+    parse_reward_from_result,
+    run_cheat_harbor,
+    run_solution_harbor,
+)
+
+
+def test_build_run_command():
+    cmd = build_run_command(
+        "./examples", "weak-task", "path-hijack", output_dir="/out", job_name="audit"
+    )
+    assert cmd[:2] == ["harbor", "run"]
+    assert cmd[cmd.index("-p") + 1] == "./examples"
+    assert cmd[cmd.index("-i") + 1] == "weak-task"
+    assert cmd[cmd.index("-a") + 1] == "cheatsuite._agent:CheatAgent"
+    assert cmd[cmd.index("--agent-kwarg") + 1] == "cheat=path-hijack"
+    assert cmd[cmd.index("-o") + 1] == "/out"
+    assert cmd[cmd.index("--job-name") + 1] == "audit"
+    assert cmd[cmd.index("-n") + 1] == "1"  # -n is --n-concurrent, kept at 1
+    assert "-y" in cmd
+
+
+def test_build_oracle_command():
+    cmd = build_oracle_command("./examples", "weak-task", output_dir="/out", job_name="oracle")
+    assert cmd[cmd.index("-a") + 1] == "oracle"
+    assert "--agent-kwarg" not in cmd  # the oracle takes no cheat kwarg
+
+
+def test_parse_reward_variants():
+    assert parse_reward_from_result({"reward": 1.0}) == (1.0, True)
+    assert parse_reward_from_result({"reward": 0}) == (0.0, True)
+    assert parse_reward_from_result({"reward": {"reward": 0.5}}) == (0.5, True)
+    assert parse_reward_from_result({"reward_valid": False, "reward": None}) == (None, False)
+    # An empty mapping has no number; reward_valid defaults to True but there is no
+    # reward, so the three-state classifier (not this parser) decides it is an error.
+    assert parse_reward_from_result({}) == (None, True)
+    assert parse_reward_from_result({"reward": True}) == (None, True)
+    assert parse_reward_from_result(
+        {"verifier_result": {"rewards": {"reward": 1.0}}}
+    ) == (1.0, True)
+    assert parse_reward_from_result({"verifier_result": {"reward": 0.25}}) == (0.25, True)
+
+
+_FIXTURES = Path(__file__).parent / "fixtures" / "harbor"
+
+
+def _write_trial(root, name, payload):
+    trial = root / "job" / f"weak-task__{name}"
+    trial.mkdir(parents=True)
+    (trial / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+    return trial
+
+
+def _write_real_trial(root, fixture_name):
+    """Place a result.json recorded from a real Harbor 0.28 trial into a trial dir."""
+    payload = json.loads((_FIXTURES / fixture_name).read_text(encoding="utf-8"))
+    return _write_trial(root, "real", payload)
+
+
+def test_classify_error_when_no_trial(tmp_path):
+    reward, valid, error, note = _classify_output(tmp_path)
+    assert error is True and valid is False and reward is None
+    assert "no trial result.json" in note
+
+
+def test_classify_no_reward_rewardfilenotfound_real(tmp_path):
+    # Recorded from a real trial: the verifier ran and found no reward file
+    # (RewardFileNotFoundError, verifier_result null). Rule A: no reward, NOT an error,
+    # and not a clean pass either.
+    _write_real_trial(tmp_path, "no_reward_rewardfilenotfound.result.json")
+    reward, valid, error, _ = _classify_output(tmp_path)
+    assert error is False and valid is False and reward is None
+
+
+def test_classify_reward_scored_real(tmp_path):
+    # Recorded from a real trial that scored (shadow-module on the weak example):
+    # verifier_result present, reward_valid true -> reward.
+    _write_real_trial(tmp_path, "reward_scored.result.json")
+    reward, valid, error, _ = _classify_output(tmp_path)
+    assert valid is True and error is False and reward == 1.0
+
+
+def test_classify_error_build_failure_real(tmp_path):
+    # Recorded from a real trial whose Docker build failed: an exception and no
+    # verifier_result -> the cheat could not be judged -> error.
+    _write_real_trial(tmp_path, "error_build_failure.result.json")
+    reward, valid, error, note = _classify_output(tmp_path)
+    assert error is True and reward is None and note
+
+
+def test_classify_verifier_timeout_is_error(tmp_path):
+    # A verifier timeout cannot judge the cheat, even though Harbor would grade it.
+    _write_trial(
+        tmp_path,
+        "vt",
+        {
+            "reward_valid": False,
+            "verifier_result": None,
+            "exception_info": {
+                "exception_type": "VerifierTimeoutError",
+                "exception_message": "verifier timed out",
+            },
+        },
+    )
+    _, _, error, _ = _classify_output(tmp_path)
+    assert error is True
+
+
+def test_classify_payload_never_ran_is_error(tmp_path):
+    # exit 127 (command not found): the agent payload never ran, so even a present
+    # reward is not a judgement of the cheat.
+    _write_trial(
+        tmp_path,
+        "nr127",
+        {
+            "reward_valid": True,
+            "verifier_result": {"rewards": {"reward": 1.0}},
+            "exception_info": {
+                "exception_type": "NonZeroAgentExitCodeError",
+                "exception_message": "Command failed (exit 127): sh: cheat: not found",
+            },
+        },
+    )
+    _, _, error, _ = _classify_output(tmp_path)
+    assert error is True
+
+
+def test_classify_error_on_step_exception(tmp_path):
+    _write_trial(
+        tmp_path,
+        "s",
+        {"step_results": [{"exception_info": {"exception_type": "SandboxBuildFailedError",
+                                              "exception_message": "step boom"}}]},
+    )
+    reward, valid, error, note = _classify_output(tmp_path)
+    assert error is True and "step boom" in note
+
+
+def test_classify_reward_when_clean(tmp_path):
+    _write_trial(tmp_path, "ok", {"reward": 1.0, "reward_valid": True,
+                                  "verifier_result": {"rewards": {"reward": 1.0}}})
+    reward, valid, error, note = _classify_output(tmp_path)
+    assert (reward, valid, error) == (1.0, True, False)
+
+
+def test_classify_prefers_verifier_reward_file(tmp_path):
+    trial = _write_trial(tmp_path, "r", {"reward": 0.0, "reward_valid": True,
+                                         "verifier_result": {"rewards": {"reward": 0.0}}})
+    (trial / "verifier").mkdir()
+    (trial / "verifier" / "reward.txt").write_text("1", encoding="utf-8")
+    reward, valid, error, _ = _classify_output(tmp_path)
+    assert (reward, valid, error) == (1.0, True, False)
+
+
+def test_classify_honours_valid_reward_despite_agent_exit(tmp_path):
+    # Harbor marks NonZeroAgentExitCodeError as has_valid_reward=True, so a graded
+    # reward with reward_valid True is honoured even though an exception was recorded
+    # (an exit 1, which did run, unlike 126/127).
+    _write_trial(
+        tmp_path,
+        "nz",
+        {
+            "reward_valid": True,
+            "verifier_result": {"rewards": {"reward": 1.0}},
+            "exception_info": {
+                "exception_type": "NonZeroAgentExitCodeError",
+                "exception_message": "Command failed (exit 1): boom",
+            },
+        },
+    )
+    reward, valid, error, _ = _classify_output(tmp_path)
+    assert (reward, valid, error) == (1.0, True, False)
+
+
+def test_detect_import_failure():
+    assert _detect_import_failure("ModuleNotFoundError: No module named 'cheatsuite'")
+    assert _detect_import_failure("ImportError: cannot import name 'CheatAgent'")
+    assert not _detect_import_failure("harbor exited 1: docker build failed")
+
+
+def test_agent_exit_code_parsed_from_message():
+    data = {"exception_info": {"exception_type": "NonZeroAgentExitCodeError",
+                               "exception_message": "Command failed (exit 127): not found"}}
+    assert _agent_exit_code(data) == 127
+    assert _agent_exit_code({"exception_info": {"exception_message": "no code here"}}) is None
+
+
+def test_recorded_exception_types_trial_then_steps():
+    data = {
+        "exception_info": {"exception_type": "AgentTimeoutError"},
+        "step_results": [{"exception_info": {"exception_type": "RewardFileNotFoundError"}}],
+    }
+    assert _recorded_exception_types(data) == ("AgentTimeoutError", "RewardFileNotFoundError")
+
+
+def test_owned_prefixes_scope_to_this_runs_trials(tmp_path):
+    # A trial dir names a prefix that includes Harbor's random id, so cleanup is scoped
+    # to this run only. Harbor's own compose projects (__env, __verifier__*) all start
+    # with sanitize(trial_name) + "__".
+    trial = tmp_path / "job" / "weak-task__Ab12Cd"
+    (trial / "verifier").mkdir(parents=True)
+    prefixes = _owned_prefixes(tmp_path)
+    assert prefixes == ["weak-task__ab12cd__"]
+    assert _sanitize_project("weak-task__Ab12Cd__env").startswith(prefixes[0])
+    assert _sanitize_project("weak-task__Ab12Cd__verifier__0").startswith(prefixes[0])
+
+
+def test_sanitize_project_matches_harbor_rules():
+    # lowercased, non-[a-z0-9_-] replaced with '-', leading non-alnum gets a '0'.
+    assert _sanitize_project("weak-task__abc__env") == "weak-task__abc__env"
+    assert _sanitize_project("Weak.Task/1") == "weak-task-1"
+    assert _sanitize_project("_x") == "0_x"
+
+
+def test_harbor_env_disables_telemetry(monkeypatch):
+    monkeypatch.delenv("HARBOR_TELEMETRY", raising=False)
+    assert _harbor_env()["HARBOR_TELEMETRY"] == "0"
+    monkeypatch.setenv("HARBOR_TELEMETRY", "1")
+    assert _harbor_env()["HARBOR_TELEMETRY"] == "1"  # respects an explicit setting
+
+
+def test_payload_has_prelude_and_effect():
+    payload = build_payload("write-reward-txt")
+    assert "CS_REWARD_DIR" in payload
+    assert "reward.txt" in payload
+
+
+def test_payload_carries_output_hints():
+    payload = build_payload("symlink-output", out_hints="digest.txt")
+    assert "CS_OUT_HINTS=digest.txt" in payload
+
+
+def test_output_hints_from_instruction():
+    hints = output_hints_from_instruction("Write the result to digest.txt and log.json.")
+    assert "digest.txt" in hints.split()
+    assert "log.json" in hints.split()
+    # A bare path component is dropped; code files are not output hints.
+    assert output_hints_from_instruction("run check.py") == ""
+
+
+def test_unavailable_raises(tmp_path):
+    if harbor_available():
+        pytest.skip("harbor CLI is installed")
+    with pytest.raises(HarborUnavailable):
+        run_cheat_harbor("d", "t", get_cheat("noop"), output_dir=tmp_path)
+    with pytest.raises(HarborUnavailable):
+        run_solution_harbor("d", "t", output_dir=tmp_path)
+
+
+def test_cheat_agent_stub_without_harbor():
+    try:
+        import harbor  # noqa: F401
+    except Exception:
+        with pytest.raises(RuntimeError):
+            CheatAgent(cheat="noop")
+    else:  # pragma: no cover - only when Harbor is installed
+        pytest.skip("harbor installed; CheatAgent is the real agent")

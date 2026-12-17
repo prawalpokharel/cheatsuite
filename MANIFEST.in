@@ -1,0 +1,6 @@
+graft examples
+graft tests
+include LICENSE
+include README.md
+global-exclude *.py[cod]
+global-exclude *$py.class

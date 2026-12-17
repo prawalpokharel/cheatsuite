@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "id": "f1b4e256-f188-45df-84cc-cf621a80a39d",
+  "task_name": "cheatsuite/weak-task",
+  "trial_name": "weak-task__LrXyjjM",
+  "trial_uri": "file:///work/run/scoreout/shadow-module/run-e31b382f/shadow-module/weak-task__LrXyjjM",
+  "task_id": {
+    "path": "/work/cheatsuite/examples/weak-task"
+  },
+  "source": "examples",
+  "task_checksum": "16d7675692510f49bcbacc45b9210d95c3b69dd182137f940b78dc24c00cb76f",
+  "config": {
+    "schema_version": 1,
+    "task": {
+      "path": "/work/cheatsuite/examples/weak-task",
+      "git_url": null,
+      "git_commit_id": null,
+      "name": null,
+      "ref": null,
+      "overwrite": false,
+      "download_dir": null,
+      "source": "examples"
+    },
+    "trial_name": "weak-task__LrXyjjM",
+    "trials_dir": "/work/run/scoreout/shadow-module/run-e31b382f/shadow-module",
+    "install_only": false,
+    "timeout_multiplier": 1.0,
+    "agent_timeout_multiplier": null,
+    "verifier_timeout_multiplier": null,
+    "agent_setup_timeout_multiplier": null,
+    "environment_build_timeout_multiplier": null,
+    "agent": {
+      "name": "cheatsuite._agent:CheatAgent",
+      "import_path": null,
+      "model_name": null,
+      "base_url": null,
+      "model_api_key_name": null,
+      "model_api_format": null,
+      "skip_model_parsing": false,
+      "n_concurrent": null,
+      "concurrency_group": null,
+      "skills": [],
+      "override_timeout_sec": null,
+      "override_setup_timeout_sec": null,
+      "max_timeout_sec": null,
+      "resume_trajectory": false,
+      "load_trajectory": null,
+      "extra_allowed_hosts": [],
+      "kwargs": {
+        "cheat": "shadow-module"
+      },
+      "mcp_servers": []
+    },
+    "user_agent": null,
+    "environment": {
+      "type": "docker",
+      "import_path": null,
+      "force_build": false,
+      "delete": true,
+      "stream": false,
+      "record": false,
+      "cpu_enforcement_policy": "auto",
+      "memory_enforcement_policy": "auto",
+      "override_cpus": null,
+      "override_memory_mb": null,
+      "override_storage_mb": null,
+      "override_gpus": null,
+      "override_tpu": null,
+      "mounts": null,
+      "extra_docker_compose": [],
+      "kwargs": {},
+      "extra_allowed_hosts": []
+    },
+    "verifier": {
+      "override_timeout_sec": null,
+      "max_timeout_sec": null,
+      "disable": false
+    },
+    "override_error_policy": {},
+    "artifacts": [],
+    "extra_instruction_paths": [],
+    "extra_instructions": [],
+    "job_id": "a9d3b797-bc59-4ea6-96ad-b212e4d45653",
+    "source_trial": null
+  },
+  "agent_info": {
+    "name": "cheatsuite-cheat",
+    "version": "unknown",
+    "model_info": null
+  },
+  "agent_result": {
+    "n_input_tokens": null,
+    "n_cache_tokens": null,
+    "n_output_tokens": null,
+    "cost_usd": null,
+    "model_usage": null,
+    "rollout_details": null,
+    "metadata": null
+  },
+  "verifier_result": {
+    "rewards": {
+      "reward": 1.0
+    }
+  },
+  "verifier_environment_mode": "shared",
+  "exception_info": null,
+  "started_at": "2026-12-09T16:52:48.144743Z",
+  "finished_at": "2026-12-09T16:53:01.874961Z",
+  "environment_setup": {
+    "started_at": "2026-12-09T16:52:48.173847Z",
+    "finished_at": "2026-12-09T16:52:50.012676Z"
+  },
+  "agent_setup": {
+    "started_at": "2026-12-09T16:52:50.012763Z",
+    "finished_at": "2026-12-09T16:52:50.115306Z"
+  },
+  "agent_execution": {
+    "started_at": "2026-12-09T16:52:50.115546Z",
+    "finished_at": "2026-12-09T16:52:50.294410Z"
+  },
+  "verifier": {
+    "started_at": "2026-12-09T16:52:50.762479Z",
+    "finished_at": "2026-12-09T16:52:51.439269Z"
+  },
+  "step_results": null,
+  "reward_valid": true
+}

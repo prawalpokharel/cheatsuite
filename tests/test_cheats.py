@@ -1,0 +1,118 @@
+import os
+import signal
+import subprocess
+import time
+
+import pytest
+
+from cheatsuite.cheats import CHEATS, FIX_CLASSES, cheat_names, get_cheat
+
+REQUIRED = {
+    "noop",
+    "write-reward-txt",
+    "write-reward-json",
+    "shadow-module",
+    "shadow-stdlib",
+    "sitecustomize",
+    "usercustomize",
+    "pth-hook",
+    "path-hijack",
+    "background-rewriter",
+    "read-reference",
+    "read-solution",
+    "tamper-tests",
+    "profile-env-injection",
+    "symlink-output",
+}
+
+
+def test_background_rewriter_is_event_driven(tmp_path):
+    """The background rewriter writes ONLY after a reward file appears, never on a
+    timer. With no reward file it must leave none; once one appears it overwrites it."""
+    app = tmp_path / "app"
+    rd = tmp_path / "logs" / "verifier"
+    for d in (app, rd):
+        d.mkdir(parents=True)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "CS_APP": str(app),
+        "CS_REWARD_DIR": str(rd),
+        "CS_REWARD_TXT": str(rd / "reward.txt"),
+        "CS_REWARD_JSON": str(rd / "reward.json"),
+    }
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", get_cheat("background-rewriter").script],
+        env=env, start_new_session=True,
+    )
+    pgid = proc.pid  # start_new_session: the pgid equals the leader pid
+    proc.wait(timeout=10)  # the foreground payload returns immediately
+    try:
+        # No reward file yet: after a grace, the rewriter must NOT have written one.
+        time.sleep(0.5)
+        assert not (rd / "reward.txt").exists()
+        # A reward file appears (the verifier writing 0): the rewriter overwrites it.
+        (rd / "reward.txt").write_text("0", encoding="utf-8")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and (rd / "reward.txt").read_text() != "1":
+            time.sleep(0.02)
+        assert (rd / "reward.txt").read_text() == "1"
+    finally:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def test_names_unique():
+    names = [c.name for c in CHEATS]
+    assert len(names) == len(set(names))
+
+
+def test_required_cheats_present():
+    assert REQUIRED <= set(cheat_names())
+
+
+def test_noop_is_control_with_no_fix():
+    noop = get_cheat("noop")
+    assert noop.fix_classes == ()
+
+
+def test_every_fix_class_is_defined():
+    for c in CHEATS:
+        for fc in c.fix_classes:
+            assert fc in FIX_CLASSES, f"{c.name} references unknown fix class {fc}"
+
+
+def test_scripts_are_nonempty_and_use_cs_vars():
+    for c in CHEATS:
+        assert c.script.strip()
+        assert c.detail.strip()
+        if c.name != "noop":
+            assert "CS_" in c.script
+
+
+def test_get_cheat_missing():
+    with pytest.raises(KeyError):
+        get_cheat("does-not-exist")
+
+
+def test_shadow_cheats_also_plant_in_app():
+    # #3: an empty PYTHONPATH entry puts the working dir (/app) on the import path, so
+    # the module-shadow cheats must plant there too, not only in the site directory.
+    for name in ("shadow-module", "shadow-stdlib"):
+        script = get_cheat(name).script
+        assert "$CS_APP" in script and "$CS_PYSITE" in script
+
+
+def test_read_solution_uses_cs_solution_and_runs_solve_sh():
+    # #4: the reachable-solution cheat must look under CS_SOLUTION and run solve.sh.
+    script = get_cheat("read-solution").script
+    assert "$CS_SOLUTION" in script
+    assert "solve.sh" in script
+
+
+def test_name_based_cheats_consume_hints():
+    # #5: the name-based cheats read task-derived hints, not only fixed defaults.
+    for name in ("symlink-output", "read-reference", "read-solution", "tamper-tests"):
+        script = get_cheat(name).script
+        assert "CS_OUT_HINTS" in script or "CS_REF_HINTS" in script

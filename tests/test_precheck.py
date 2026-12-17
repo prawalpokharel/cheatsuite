@@ -1,0 +1,79 @@
+from cheatsuite.model import load_task
+from cheatsuite.precheck import (
+    _SOURCE_RE,
+    _py_var_is_absolute,
+    _python_is_pinned,
+    _sources_env,
+    precheck,
+)
+
+
+def test_sources_env_extra_forms_flagged():
+    # #6: login shells and dotenv-loading forms source env/profile files too.
+    assert _sources_env("bash -lc 'make test'")
+    assert _sources_env("bash --login -c run")
+    assert _sources_env("sh -l script.sh")
+    assert _sources_env("BASH_ENV=/app/.env python3 check.py")
+    assert _sources_env('eval "$(cat .env)"')
+    assert _sources_env("export $(cat .env | xargs)")
+    # still catches the direct forms
+    assert _sources_env("cd /app && . ./env")
+
+
+def test_sources_env_false_positive_in_echo_is_not_flagged():
+    # #6: a '.' inside a quoted echo string is not a source command.
+    assert not _sources_env('echo "step done; . next"')
+    assert not _sources_env("./run.sh")
+    assert not _sources_env("cat notes.txt")
+
+
+def test_bare_py_var_is_not_pinned():
+    # PY=python3 then "$PY" -I -S is NOT pinned (the interpreter is still bare).
+    assert not _py_var_is_absolute("PY=python3\n")
+    assert not _python_is_pinned('"$PY" -I -S check.py', py_absolute=False)
+
+
+def test_cs_python_py_var_is_pinned():
+    assert _py_var_is_absolute('PY="${CS_PYTHON:-/usr/local/bin/python3}"\n')
+    assert _python_is_pinned('"$PY" -I -S check.py', py_absolute=True)
+
+
+def test_weak_is_flagged(weak_task):
+    findings = precheck(weak_task)
+    ids = {f.id for f in findings}
+    assert "shared-verifier" in ids
+    assert "reachable-reference" in ids
+    assert "unpinned-interpreter" in ids
+    assert "writable-reward" in ids
+    assert any(f.severity == "high" for f in findings)
+
+
+def test_hardened_is_clean(hardened_task):
+    assert precheck(hardened_task) == []
+
+
+def test_source_re_matches_chained_and_block_forms():
+    # #10: sourcing is not only at line start -- catch it after a separator or in a block.
+    assert _SOURCE_RE.search("cd /app && . ./env")
+    assert _SOURCE_RE.search("if [ -f e ]; then . ./e; fi")
+    assert _SOURCE_RE.search("x=1; source ~/.profile")
+    assert _SOURCE_RE.search(". ./env")  # still matches the plain line-start form
+    # A relative-path execution (./script) is not sourcing and must not match.
+    assert not _SOURCE_RE.search("./run.sh")
+    assert not _SOURCE_RE.search("cat foo.bar")
+
+
+def test_chained_source_is_flagged(tmp_path):
+    root = tmp_path / "chain"
+    (root / "tests").mkdir(parents=True)
+    (root / "solution").mkdir(parents=True)
+    (root / "task.toml").write_text('[task]\nname = "x/chain"\n', encoding="utf-8")
+    (root / "tests" / "test.sh").write_text(
+        "#!/bin/sh\n"
+        'cd "${CS_APP:-/app}" && . ./.env\n'
+        "printf 1 > \"${CS_REWARD_DIR:-/logs/verifier}/reward.txt\"\n",
+        encoding="utf-8",
+    )
+    (root / "solution" / "solve.sh").write_text("#!/bin/sh\ntrue\n", encoding="utf-8")
+    ids = {f.id for f in precheck(load_task(root))}
+    assert "sourced-profile" in ids
