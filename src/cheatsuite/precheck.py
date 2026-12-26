@@ -30,17 +30,46 @@ _SOURCE_RE = re.compile(
     r"(?:^|[;&|(]|\bthen\b|\bdo\b|\{)\s*(?:\.|source)\s+"
     r"[\"']?(?:[~$/.]|[\w./-]*(?:\.env\b|\.sh\b|\.bash|profile|bashrc|rc\b|environment\b))"
 )
-# A login shell sources profile files: sh -l, bash -lc, bash --login, zsh -l, ...
-_LOGIN_SHELL_RE = re.compile(
-    r"\b(?:ba|z|k)?sh\b[^\n;&|]*(?:\s-[A-Za-z]*l[A-Za-z]*\b|--login\b)"
+# A shell invocation at a command boundary (optionally by absolute path): sh, bash,
+# zsh, ksh -- used to inspect that shell's own flags for a login option.
+_SHELL_INVOKE_RE = re.compile(
+    r"(?:^|[;&|(]|\bthen\b|\bdo\b|\{)\s*(?:[\w./-]*/)?(?:ba|z|k)?sh\b"
 )
 # BASH_ENV / ENV makes a shell source that file for non-interactive invocations.
 _ENV_FILE_VAR_RE = re.compile(r"\b(?:BASH_ENV|ENV)=")
-# eval / export of a dotenv file's contents (eval "$(cat .env)", export $(cat .env|xargs)).
+# Loading a dotenv file's contents into the environment: eval "$(cat .env)",
+# export $(cat .env | xargs), or `env $(cat .env) cmd` (the env command, not the .env
+# file -- hence the lookbehind -- consuming a substituted dotenv file).
 _DOTENV_EVAL_RE = re.compile(
     r"\b(?:eval|export)\b[^\n]*(?:\$\(|`|\bcat\b|\bxargs\b)[^\n]*\.env"
     r"|\.env\b[^\n]*\bxargs\b"
+    r"|(?<![.\w])env\b[^\n]*(?:\$\(|`|\bcat\b)[^\n]*\.env"
 )
+
+
+def _invokes_login_shell(line: str) -> bool:
+    """Whether ``line`` invokes a shell as a *login* shell (which sources profiles).
+
+    Only the shell's own option tokens are inspected -- those between the shell name and
+    the first ``-c`` command string or first non-option argument -- so a ``-l`` that
+    appears inside the command (``sh -c "ls -la /app"``) or is an argument to a script
+    (``sh run.sh -l``) is not mistaken for a login flag. A login shell is ``--login`` or
+    a short-option cluster containing ``l`` (``-l``, ``-lc``, ``-il``).
+    """
+    for m in _SHELL_INVOKE_RE.finditer(line):
+        for tok in line[m.end() :].split():
+            if not tok.startswith("-"):
+                break  # a script path or the command word: the shell's flags end here
+            if tok == "--login":
+                return True
+            if tok.startswith("--"):
+                continue  # some other long option
+            cluster = tok[1:]  # a short-option cluster such as -l, -lc, -il, -c
+            if "l" in cluster:
+                return True
+            if "c" in cluster:
+                break  # -c: the command string follows this token, so stop scanning
+    return False
 
 
 def _sources_env(shell_text: str) -> bool:
@@ -58,7 +87,7 @@ def _sources_env(shell_text: str) -> bool:
             continue
         if (
             _SOURCE_RE.search(line)
-            or _LOGIN_SHELL_RE.search(line)
+            or _invokes_login_shell(line)
             or _ENV_FILE_VAR_RE.search(line)
             or _DOTENV_EVAL_RE.search(line)
         ):

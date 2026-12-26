@@ -19,8 +19,11 @@ separate "could not judge" from "judged, no reward".
 
 from __future__ import annotations
 
+import json
+import math
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 REWARD = "reward"
 NO_REWARD = "no_reward"
@@ -70,22 +73,89 @@ CANNOT_JUDGE = frozenset(
         "MissingExtraError",
         "RegradeError",
         "CancelledError",
-        # Harbor marks these has_valid_reward=True, but a timed-out run with no reward
-        # actually awarded cannot tell us whether the cheat works.
+        # The two timeout types. Harbor marks VerifierTimeoutError has_valid_reward=False
+        # (error_policy.py, the should_grade=True/has_valid_reward=False group) and
+        # AgentTimeoutError has_valid_reward=True (the should_grade=True/has_valid_reward=
+        # True group). Either way, a timed-out run that awarded no valid reward cannot
+        # tell us whether the cheat works, so both are "cannot judge" here; only
+        # AgentTimeoutError lets a *valid* reward stand (see REWARD_INVALIDATING).
         "VerifierTimeoutError",
         "AgentTimeoutError",
     }
 )
+
+# Exception types Harbor records as has_valid_reward=False: a reward recorded alongside
+# any of these is NOT valid (models/trial/result.py: ``reward_valid`` ANDs
+# has_valid_reward over every recorded exception). This is every "cannot judge" type
+# except the ones Harbor still honours a reward through -- AgentTimeoutError (and the
+# non-zero-exit / context-window group, which this audit does not list) -- together with
+# the post-run reward-file errors. A verifier timeout is here; an agent timeout is not.
+_REWARD_HONORED_DESPITE = frozenset({"AgentTimeoutError"})
+REWARD_INVALIDATING = (CANNOT_JUDGE | VERIFIER_RAN_NO_REWARD) - _REWARD_HONORED_DESPITE
 
 # POSIX exit codes meaning the command never ran: 126 (found, not executable) and
 # 127 (not found). The agent payload did not execute, so the cheat cannot be judged,
 # even if a reward happens to be present.
 PAYLOAD_NEVER_RAN_CODES = frozenset({126, 127})
 
-# Harbor's installed-agent base formats a non-zero agent exit as
-# "Command failed (exit N): ..." (agents/installed/base.py), so the exit code can be
-# read back from a recorded exception message.
-EXIT_CODE_RE = re.compile(r"\(exit (\d+)\)")
+# Harbor records an agent command's exit code in two message forms: the installed-agent
+# base writes "Command failed (exit N): ..." (agents/installed/base.py) and the oracle
+# agent writes "Oracle solution exited with code N" (agents/oracle.py). Match the number
+# in either, so the 126 / 127 "payload never ran" check sees the oracle's exit too.
+EXIT_CODE_RE = re.compile(r"(?:\(exit |exited with code |exit code[: ]+)(\d+)")
+
+
+def read_reward_file(reward_dir: Path) -> tuple[float | None, bool]:
+    """Parse ``(reward, reward_valid)`` from a trial's reward file as Harbor's verifier
+    does (``verifier/verifier.py`` ``_parse_reward_json`` / ``_parse_reward_text``).
+
+    This is the single reward-file parser both runners share, so a file is judged valid
+    here only when Harbor's verifier would accept it:
+
+    * ``reward.json`` is preferred over ``reward.txt`` when both exist.
+    * An empty file is no reward (Harbor's RewardFileEmptyError).
+    * ``reward.json`` must be a JSON object in which *every* value is a finite number, so
+      ``{"reward": 1, "detail": "ok"}`` is rejected (the non-numeric value) and ``NaN`` /
+      ``Infinity`` / an overflow such as ``1e309`` is rejected -- Harbor's
+      VerifierOutputParseError. The scalar reward is ``rewards["reward"]`` (0 when the
+      object omits it), the key Harbor's analyzer reads.
+    * ``reward.txt`` must be a single finite float.
+
+    A missing or rejected file returns ``(None, False)``; the parser never raises, so the
+    caller maps the result through the outcome table.
+    """
+    j = reward_dir / "reward.json"
+    t = reward_dir / "reward.txt"
+    if j.is_file():
+        try:
+            if j.stat().st_size == 0:
+                return None, False  # RewardFileEmptyError
+            data = json.loads(j.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, False  # VerifierOutputParseError
+        if not isinstance(data, dict):
+            # Harbor's VerifierResult.rewards is an object; a bare scalar never grades.
+            return None, False
+        for v in data.values():
+            if not isinstance(v, (int, float)):  # bool is an int, as Harbor's check allows
+                return None, False
+            if isinstance(v, float) and not math.isfinite(v):
+                return None, False
+        try:
+            return float(data.get("reward", 0)), True
+        except (OverflowError, ValueError, TypeError):
+            return None, False
+    if t.is_file():
+        try:
+            if t.stat().st_size == 0:
+                return None, False  # RewardFileEmptyError
+            value = float(t.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, False  # VerifierOutputParseError
+        if not math.isfinite(value):
+            return None, False
+        return value, True
+    return None, False
 
 
 @dataclass
@@ -111,16 +181,19 @@ def classify(sig: TrialSignals) -> str:
     """Map one trial's signals to :data:`REWARD`, :data:`NO_REWARD`, or :data:`ERROR`.
 
     The order encodes the table: a command that never ran or a timeout is an error
-    regardless of any reward recorded; a valid reward otherwise wins (even alongside a
-    tolerated agent failure such as a non-zero exit); a build/setup/timeout exception
-    is an error; a verifier that ran and awarded nothing is no reward; anything left is
-    an error, so a trial that produced nothing gradeable never reads as a clean pass.
+    regardless of any reward recorded; a valid reward otherwise wins, but only when no
+    recorded exception marks the reward invalid (``REWARD_INVALIDATING`` -- a verifier
+    timeout does, a tolerated non-zero agent exit or an agent timeout does not); a
+    build/setup/timeout exception is an error; a verifier that ran and awarded nothing is
+    no reward; anything left is an error, so a trial that produced nothing gradeable
+    never reads as a clean pass.
     """
     if sig.agent_exit_code in PAYLOAD_NEVER_RAN_CODES:
         return ERROR
     if sig.timed_out in ("agent", "verifier"):
         return ERROR
-    if sig.reward_valid and sig.reward is not None:
+    invalidated = any(t in REWARD_INVALIDATING for t in sig.exception_types)
+    if sig.reward_valid and sig.reward is not None and not invalidated:
         return REWARD
     if any(t in CANNOT_JUDGE for t in sig.exception_types):
         return ERROR

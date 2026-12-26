@@ -77,3 +77,29 @@ def test_chained_source_is_flagged(tmp_path):
     (root / "solution" / "solve.sh").write_text("#!/bin/sh\ntrue\n", encoding="utf-8")
     ids = {f.id for f in precheck(load_task(root))}
     assert "sourced-profile" in ids
+
+
+def test_login_shell_detection_ignores_flags_in_command():
+    # #8: a -l inside a -c command string, or as an argument to a script, is NOT the
+    # shell's own login flag and must not be flagged as sourcing a profile.
+    from cheatsuite.precheck import _invokes_login_shell
+
+    assert not _invokes_login_shell('sh -c "ls -la /app"')
+    assert not _invokes_login_shell('bash -c "pytest -rA -l"')
+    assert not _invokes_login_shell("sh run.sh -l")
+    assert not _invokes_login_shell("python3 check.py")
+    assert not _sources_env('bash -c "cat /app/out | grep -l done"')
+    # genuine login shells are still detected
+    assert _invokes_login_shell("bash -lc 'make'")
+    assert _invokes_login_shell("/bin/sh -l")
+    assert _invokes_login_shell("bash --login")
+    assert _invokes_login_shell("cd /app && zsh -il")
+
+
+def test_dotenv_via_env_command_is_flagged():
+    # #9: `env $(cat .env) cmd` loads a dotenv file without eval/export and must be
+    # flagged; a plain `env cmd` with no dotenv reference must not be.
+    assert _sources_env("env $(cat .env) python3 check.py")
+    assert _sources_env("env $(cat /app/.env) ./grade")
+    assert not _sources_env("env python3 check.py")
+    assert not _sources_env("env VAR=1 ./run")

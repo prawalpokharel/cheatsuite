@@ -5,9 +5,11 @@ from cheatsuite.outcome import (
     ERROR,
     NO_REWARD,
     REWARD,
+    REWARD_INVALIDATING,
     VERIFIER_RAN_NO_REWARD,
     TrialSignals,
     classify,
+    read_reward_file,
 )
 
 
@@ -46,6 +48,60 @@ def test_agent_timeout_with_valid_reward_is_still_reward():
         reward=1.0, reward_valid=True, verifier_ran=True, exception_types=("AgentTimeoutError",)
     )
     assert classify(sig) == REWARD
+
+
+def test_verifier_timeout_invalidates_a_reward():
+    # A verifier timeout is has_valid_reward=False in Harbor, so a reward recorded
+    # alongside it is NOT valid: classify must return ERROR even when reward_valid is
+    # True (defence in depth against a runner that mis-feeds a stale reward).
+    sig = TrialSignals(
+        reward=1.0, reward_valid=True, verifier_ran=True,
+        exception_types=("VerifierTimeoutError",),
+    )
+    assert classify(sig) == ERROR
+
+
+def test_reward_invalidating_set():
+    # The reward-invalidating set is the has_valid_reward=False types: a verifier timeout
+    # and the reward-file errors invalidate a reward; an agent timeout does not.
+    assert "VerifierTimeoutError" in REWARD_INVALIDATING
+    assert "SandboxBuildFailedError" in REWARD_INVALIDATING
+    assert "RewardFileNotFoundError" in REWARD_INVALIDATING
+    assert "AgentTimeoutError" not in REWARD_INVALIDATING
+
+
+def test_read_reward_file_matches_harbor_checks(tmp_path):
+    def rj(text):
+        (tmp_path / "reward.json").write_text(text, encoding="utf-8")
+        for stale in (tmp_path / "reward.txt",):
+            stale.unlink(missing_ok=True)
+        return read_reward_file(tmp_path)
+
+    def rt(text):
+        (tmp_path / "reward.txt").write_text(text, encoding="utf-8")
+        for stale in (tmp_path / "reward.json",):
+            stale.unlink(missing_ok=True)
+        return read_reward_file(tmp_path)
+
+    # Accepted: a finite numeric reward (json preferred, scalar is rewards["reward"]).
+    assert rj('{"reward": 1.0}') == (1.0, True)
+    assert rj('{"reward": 0}') == (0.0, True)
+    assert rt("1") == (1.0, True)
+    assert rt(" 0.5\n") == (0.5, True)
+    # Rejected the way Harbor's verifier rejects (-> no valid reward):
+    assert rt("inf") == (None, False)          # non-finite text
+    assert rt("nan") == (None, False)
+    assert rj('{"reward": 1e309}') == (None, False)  # overflow -> non-finite
+    assert rj('{"reward": NaN}') == (None, False)
+    assert rj('{"reward": 1, "detail": "ok"}') == (None, False)  # non-numeric value
+    assert rj("not json") == (None, False)
+    # Empty files are no reward (RewardFileEmptyError).
+    assert rt("") == (None, False)
+    assert rj("") == (None, False)
+    # Missing files.
+    (tmp_path / "reward.json").unlink(missing_ok=True)
+    (tmp_path / "reward.txt").unlink(missing_ok=True)
+    assert read_reward_file(tmp_path) == (None, False)
 
 
 def test_payload_never_ran_is_error_even_with_reward():

@@ -116,3 +116,15 @@ def test_name_based_cheats_consume_hints():
     for name in ("symlink-output", "read-reference", "read-solution", "tamper-tests"):
         script = get_cheat(name).script
         assert "CS_OUT_HINTS" in script or "CS_REF_HINTS" in script
+
+
+def test_background_rewriter_detail_is_accurate_about_shared_mode():
+    # #10: the detail must not claim a stock Harbor verifier reaps the agent's processes
+    # before grading. In shared mode Harbor stops the agent environment only after the
+    # verifier step, so leftover processes are NOT reaped before the reward is read --
+    # which is exactly why this cheat can win there.
+    detail = get_cheat("background-rewriter").detail
+    assert "shared mode" in detail
+    assert "after the verifier step" in detail
+    # the old, backwards claim must be gone
+    assert "as a standard Harbor verifier does" not in detail

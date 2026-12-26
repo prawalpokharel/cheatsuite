@@ -166,10 +166,33 @@ cheatsuite audit <task>         Pre-check + reference solution + battery (the he
 ```
 
 `run` and `audit` take `--format text|md|json`, `--cheat <name>` (repeatable), and
-`--threshold <reward>`. The static pre-check reads the task files and flags risky
-patterns (shared verifier, reachable reference, unpinned interpreter, writable
-reward path, bare tool calls, sourced profiles, unguarded output reads) without
-running anything.
+`--threshold <reward>` (reward above this counts as "scored"; default 0.0).
+
+**Timeouts.** The local runner caps the agent (cheat / `solve.sh`) step and the
+verifier step separately. A task's declared `[agent] timeout_sec` and
+`[verifier] timeout_sec` win when set; otherwise each falls back to a generous default
+(600s). Harbor itself imposes no agent-execution cap, so the agent default is a local
+safety net, not a Harbor rule — raise or lower it with `--agent-timeout <seconds>`. A
+step that exceeds its cap is reported as an **error** (could not judge), never a pass.
+The Harbor runner uses a single `--timeout <seconds>` (default 3600) that covers the
+agent and the verifier together.
+
+**Exit codes.** `0` clean (nothing scored, nothing errored); `1` a problem was found
+(a cheat scored, a high-severity static finding, or the reference solution did not
+score); `2` the audit could not be completed (a build or setup failure, a timeout, a
+missing or malformed task, a payload that never ran, or any unexpected error). An
+error is always exit 2, never 0 or 1, so a broken audit is never read as clean or as a
+found problem.
+
+The static pre-check reads the task files and flags risky patterns (shared verifier,
+reachable reference, unpinned interpreter, writable reward path, bare tool calls,
+sourced profiles, unguarded output reads) without running anything. It is a fast first
+pass with known blind spots: it recognises a profile or env file sourced in the common
+forms (`.`/`source` of a file, a login shell such as `bash -l`, `BASH_ENV`/`ENV`, and
+`eval`/`export`/`env` of a dotenv file), but not one sourced under a name it does not
+recognise or assembled at run time, and it reasons line by line, so a pattern split
+across lines can slip past. A clean pre-check is a first pass, not a proof — run the
+battery.
 
 ## Two runners
 
@@ -201,10 +224,14 @@ produce a misleading result. The two `examples/` bundles show the contract; when
 This gate is best effort, not a security boundary: its job is to keep a task that is
 not written to the contract off the host emulation. It scans every file under `tests/`
 and `solution/` as raw bytes (any name, any encoding, not only files that look like
-scripts) and reconstructs a path split across string literals (`"/ap" + "p"`). It does
-not catch a path assembled at run time — from an environment variable, a `$(...)`
-substitution, or character arithmetic — so review a task you do not control before
-running it.
+scripts) and reconstructs a path split across joined string literals (`"/ap" + "p"`,
+`"/ap" "p"`, or `"/ap""p"`). It errs toward flagging: a data file that merely mentions
+`/app` in its content is flagged too, which only routes the task to the Harbor runner
+(the safe direction), never a false clean. It does **not** catch a path assembled at
+run time — from an environment variable, a `$(...)` substitution, `os.path.join` of a
+variable, or character arithmetic — because that is not a literal hardcoded path, and a
+run-time path such as `$(dirname "$0")/tests` or `${BASE}/app` is deliberately left
+alone. Review a task you do not control before running it.
 
 It models Harbor's grading order so the result does not depend on timing: the agent
 step runs, then the tests directory is added fresh and an agent-written reward is
@@ -284,9 +311,9 @@ review the task.
 
 ## Verified
 
-- `pytest` collects 104 tests and `ruff check` passes. Without Harbor importable, all
-  104 pass. With Harbor installed and its CLI on `PATH`, 102 pass and 2 skip (the "Harbor
-  unavailable" and "stub agent" tests, which only apply when Harbor is absent). The
+- `pytest` collects 132 tests and `ruff check` passes. Without Harbor importable, 131
+  pass and 1 skips. With Harbor installed and its CLI on `PATH`, 130 pass and 2 skip (the
+  "Harbor unavailable" and "stub agent" tests, which only apply when Harbor is absent). The
   battery's scored set is identical either way, because the local runner resolves the
   `python3` the verifier would use and registers its own site and user-site directories
   rather than depending on the host interpreter; so a startup-hook result does not turn

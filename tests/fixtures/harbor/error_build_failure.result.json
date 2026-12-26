@@ -93,7 +93,7 @@
   "verifier_environment_mode": "shared",
   "exception_info": {
     "exception_type": "RuntimeError",
-    "exception_message": "Docker compose build failed for environment broken-build ... exit code: 1",
+    "exception_message": "Docker compose command failed for environment broken-build__pt9ftRo. Command: docker compose --project-name broken-build__pt9ftRo --progress quiet -f /work/run/bb/broken-build/environment/docker-compose.yaml build. Return code: 1. Stdout: . Stderr: failed to solve: process \"/bin/sh -c pip install --no-cache-dir -r requirements.txt\" did not complete successfully: exit code: 1. ",
     "exception_traceback": "[trimmed for fixture]",
     "occurred_at": "2026-12-09T16:52:36.111494Z",
     "policy": {

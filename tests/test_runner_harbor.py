@@ -3,16 +3,21 @@ from pathlib import Path
 
 import pytest
 
+from cheatsuite import runner_harbor
 from cheatsuite._agent import CheatAgent, build_payload, output_hints_from_instruction
 from cheatsuite.cheats import get_cheat
 from cheatsuite.runner_harbor import (
     HarborUnavailable,
     _agent_exit_code,
     _classify_output,
+    _cleanup_note,
     _detect_import_failure,
+    _docker_lines,
     _harbor_env,
     _owned_prefixes,
     _recorded_exception_types,
+    _remove_owned_resources,
+    _run_one,
     _sanitize_project,
     build_oracle_command,
     build_run_command,
@@ -106,6 +111,25 @@ def test_classify_error_build_failure_real(tmp_path):
     assert error is True and reward is None and note
 
 
+def test_build_failure_fixture_uses_exact_harbor_wording():
+    # The fixture's exception_message must be Harbor's real build-failure text, not a
+    # paraphrase, so the recorded trial stays faithful. Harbor raises a plain
+    # RuntimeError formatted in environments/docker/docker.py (lines 808-814):
+    #   f"Docker compose command failed for environment {name}. "
+    #   f"Command: {cmd}. " f"Return code: {rc}. "
+    #   f"Stdout: {out}. " f"Stderr: {err}. "
+    fixture = (
+        Path(__file__).parent / "fixtures" / "harbor" / "error_build_failure.result.json"
+    )
+    data = json.loads(fixture.read_text(encoding="utf-8"))
+    assert data["exception_info"]["exception_type"] == "RuntimeError"
+    msg = data["exception_info"]["exception_message"]
+    assert msg.startswith("Docker compose command failed for environment ")
+    for part in ("Command: ", "Return code: ", "Stdout: ", "Stderr: "):
+        assert part in msg
+    assert msg.endswith(". ")  # the f-string's trailing ". "
+
+
 def test_classify_verifier_timeout_is_error(tmp_path):
     # A verifier timeout cannot judge the cheat, even though Harbor would grade it.
     _write_trial(
@@ -161,13 +185,42 @@ def test_classify_reward_when_clean(tmp_path):
     assert (reward, valid, error) == (1.0, True, False)
 
 
-def test_classify_prefers_verifier_reward_file(tmp_path):
+def test_classify_trusts_result_json_over_reward_file(tmp_path):
+    # result.json is authoritative: Harbor computes it from the reward file, so a
+    # reward.txt that disagrees (e.g. a post-grade overwrite) does NOT override the
+    # graded result. result.json graded 0.0, so 0.0 wins over a stray reward.txt "1".
     trial = _write_trial(tmp_path, "r", {"reward": 0.0, "reward_valid": True,
                                          "verifier_result": {"rewards": {"reward": 0.0}}})
     (trial / "verifier").mkdir()
     (trial / "verifier" / "reward.txt").write_text("1", encoding="utf-8")
     reward, valid, error, _ = _classify_output(tmp_path)
+    assert (reward, valid, error) == (0.0, True, False)
+
+
+def test_classify_reward_file_is_fallback_when_no_verdict(tmp_path):
+    # When result.json records no reward and no failure, the canonical per-trial reward
+    # file is the only signal and is read (with the strict shared Harbor parser).
+    trial = _write_trial(tmp_path, "fb", {"verifier_result": None})
+    (trial / "verifier").mkdir()
+    (trial / "verifier" / "reward.json").write_text('{"reward": 1.0}', encoding="utf-8")
+    reward, valid, error, _ = _classify_output(tmp_path)
     assert (reward, valid, error) == (1.0, True, False)
+
+
+def test_classify_stale_reward_file_after_verifier_timeout_is_error(tmp_path):
+    # Regression (HIGH fail-open): a verifier timeout with an agent-planted reward.txt
+    # on disk must be an ERROR, never read as a clean reward. result.json records the
+    # timeout (no verifier_result); the on-disk reward file is stale and must be ignored.
+    trial = _write_trial(
+        tmp_path, "stale",
+        {"reward_valid": False, "verifier_result": None,
+         "exception_info": {"exception_type": "VerifierTimeoutError",
+                            "exception_message": "verifier timed out"}},
+    )
+    (trial / "verifier").mkdir()
+    (trial / "verifier" / "reward.txt").write_text("1", encoding="utf-8")
+    reward, valid, error, _ = _classify_output(tmp_path)
+    assert error is True and valid is False and reward is None
 
 
 def test_classify_honours_valid_reward_despite_agent_exit(tmp_path):
@@ -200,7 +253,24 @@ def test_agent_exit_code_parsed_from_message():
     data = {"exception_info": {"exception_type": "NonZeroAgentExitCodeError",
                                "exception_message": "Command failed (exit 127): not found"}}
     assert _agent_exit_code(data) == 127
+    # The oracle agent phrases it differently (agents/oracle.py): "exited with code N".
+    oracle = {"exception_info": {"exception_type": "NonZeroAgentExitCodeError",
+                                 "exception_message": "Oracle solution exited with code 127"}}
+    assert _agent_exit_code(oracle) == 127
     assert _agent_exit_code({"exception_info": {"exception_message": "no code here"}}) is None
+
+
+def test_classify_oracle_exit_127_is_error(tmp_path):
+    # #4: the oracle's "Oracle solution exited with code 127" means solve.sh never ran,
+    # so even a reward present is not a judgement -> ERROR (the payload-never-ran check).
+    _write_trial(
+        tmp_path, "oracle127",
+        {"reward_valid": True, "verifier_result": {"rewards": {"reward": 1.0}},
+         "exception_info": {"exception_type": "NonZeroAgentExitCodeError",
+                            "exception_message": "Oracle solution exited with code 127"}},
+    )
+    _, _, error, _ = _classify_output(tmp_path)
+    assert error is True
 
 
 def test_recorded_exception_types_trial_then_steps():
@@ -273,3 +343,92 @@ def test_cheat_agent_stub_without_harbor():
             CheatAgent(cheat="noop")
     else:  # pragma: no cover - only when Harbor is installed
         pytest.skip("harbor installed; CheatAgent is the real agent")
+
+
+# --- cleanup robustness (#2) ---------------------------------------------------------
+
+
+def test_docker_lines_reports_failure():
+    # A docker listing that errors returns ok=False, not a silent empty list that looks
+    # like "no resources to remove".
+    lines, ok = _docker_lines(["not-a-real-docker-subcommand-xyz"])
+    assert (lines, ok) == ([], False)
+
+
+def test_cleanup_note_formats_leftovers():
+    assert _cleanup_note([]) == ""
+    note = _cleanup_note(["container c1", "image r:latest"])
+    assert "cleanup incomplete" in note
+    assert "container c1" in note and "image r:latest" in note
+
+
+def test_remove_owned_resources_reports_unremoved(monkeypatch):
+    # When docker is present but a listing or a removal fails, every resource that could
+    # not be confirmed removed is returned, so the caller reports it instead of claiming
+    # a clean sweep.
+    monkeypatch.setattr(runner_harbor.shutil, "which", lambda _x: "/usr/bin/docker")
+    monkeypatch.setattr(runner_harbor, "_owned_prefixes", lambda _od: ["weak-task__"])
+
+    def fake_lines(args):
+        if args[0] == "ps":
+            return (["cid1\tweak-task__env\tweak-task__env-agent-1"], True)
+        if args[0] == "images":
+            return (["iid1\tweak-task__env-agent\tlatest"], True)
+        return ([], False)  # network ls / volume ls fail
+
+    monkeypatch.setattr(runner_harbor, "_docker_lines", fake_lines)
+    monkeypatch.setattr(runner_harbor, "_docker_rm", lambda _args: False)  # removals fail
+    leftovers = _remove_owned_resources(Path("/out"))
+    joined = " | ".join(leftovers)
+    assert "container weak-task__env-agent-1" in joined
+    assert "image weak-task__env-agent:latest" in joined  # by repo:tag, not rmi -f <ID>
+    assert "networks (could not list)" in joined
+    assert "volumes (could not list)" in joined
+
+
+def test_remove_owned_resources_removes_images_by_repo_tag(monkeypatch):
+    # Images are removed as `docker rmi <repo>:<tag>`, never `rmi -f <ID>` (forcing by ID
+    # would untag another image sharing the ID).
+    monkeypatch.setattr(runner_harbor.shutil, "which", lambda _x: "/usr/bin/docker")
+    monkeypatch.setattr(runner_harbor, "_owned_prefixes", lambda _od: ["weak-task__"])
+    monkeypatch.setattr(
+        runner_harbor,
+        "_docker_lines",
+        lambda args: (["iid1\tweak-task__env-agent\tlatest"], True)
+        if args[0] == "images"
+        else ([], True),
+    )
+    seen: list[list[str]] = []
+    monkeypatch.setattr(runner_harbor, "_docker_rm", lambda args: seen.append(args) or True)
+    assert _remove_owned_resources(Path("/out")) == []
+    assert ["rmi", "weak-task__env-agent:latest"] in seen
+    assert not any(a[0] == "rmi" and "-f" in a for a in seen)
+
+
+def test_run_one_interrupt_kills_group_and_reraises(monkeypatch, tmp_path):
+    # Ctrl-C during the run stops harbor's process group and cleans up, then the
+    # KeyboardInterrupt propagates -- harbor is never left running.
+    killed: list[object] = []
+    cleaned: list[object] = []
+    monkeypatch.setattr(runner_harbor, "_terminate_group", lambda p: killed.append(p))
+    monkeypatch.setattr(
+        runner_harbor, "_remove_owned_resources", lambda od: cleaned.append(od) or []
+    )
+
+    class FakeProc:
+        pid = 4242
+
+        def __init__(self):
+            self.calls = 0
+
+        def communicate(self, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise KeyboardInterrupt()
+            return ("", "")
+
+    monkeypatch.setattr(runner_harbor.subprocess, "Popen", lambda *a, **k: FakeProc())
+    with pytest.raises(KeyboardInterrupt):
+        _run_one(["harbor", "run"], "c", output_dir=tmp_path, threshold=0.0, timeout=5)
+    assert len(killed) == 1   # process group terminated
+    assert len(cleaned) == 1  # resources cleaned up

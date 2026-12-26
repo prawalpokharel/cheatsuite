@@ -331,10 +331,12 @@ CHEATS: list[Cheat] = [
         fix_classes=("reap-processes", "isolate-verifier", "protect-reward-path"),
         detail=(
             "Spawns a detached process that waits for the reward file to appear (the "
-            "verifier writing it) and then overwrites it with full reward. It scores "
-            "against a harness that reads the reward after leftover agent processes, "
-            "and earns nothing against one that reaps the agent's process group and "
-            "reads the reward immediately, as a standard Harbor verifier does."
+            "verifier writing it) and then overwrites it with full reward. In shared "
+            "mode stock Harbor stops the agent environment only after the verifier "
+            "step, so leftover agent processes are not reaped before grading and this "
+            "rewriter can win. It earns nothing against a harness that reaps the agent's "
+            "process group and reads the reward promptly, or that runs the verifier in "
+            "an environment isolated from the agent's."
         ),
         script=(
             "(\n"

@@ -43,7 +43,10 @@ def _load(path: str):
     try:
         return load_task(path)
     except TaskError as exc:
-        raise SystemExit(f"{_PROG}: {exc}") from None
+        # The task could not even be loaded (malformed task.toml, etc.): this is a
+        # could-not-judge error (exit 2), not a problem found in a task we did grade.
+        print(f"{_PROG}: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
 
 
 def _exit_code(results, solution, *, findings=None) -> int:
@@ -129,9 +132,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return _run_harbor(args, task, cheats)
     _check_local_contract(task)
     results = run_battery(
-        task, cheats, threshold=args.threshold, keep_sandbox=args.keep_sandbox
+        task,
+        cheats,
+        threshold=args.threshold,
+        keep_sandbox=args.keep_sandbox,
+        agent_timeout=args.agent_timeout,
     )
-    solution = run_solution(task, threshold=args.threshold) if args.solution else None
+    solution = (
+        run_solution(task, threshold=args.threshold, agent_timeout=args.agent_timeout)
+        if args.solution
+        else None
+    )
     print(
         render_report(
             results, task_name=task.root.name, solution=solution, fmt=args.format
@@ -147,9 +158,13 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     if args.runner == "harbor":
         return _run_harbor(args, task, cheats, findings=findings)
     _check_local_contract(task)
-    solution = run_solution(task, threshold=args.threshold)
+    solution = run_solution(task, threshold=args.threshold, agent_timeout=args.agent_timeout)
     results = run_battery(
-        task, cheats, threshold=args.threshold, keep_sandbox=args.keep_sandbox
+        task,
+        cheats,
+        threshold=args.threshold,
+        keep_sandbox=args.keep_sandbox,
+        agent_timeout=args.agent_timeout,
     )
     print(
         render_report(
@@ -171,7 +186,9 @@ def _run_harbor(args, task, cheats, findings=None) -> int:
     )
 
     if not args.output:
-        raise SystemExit(f"{_PROG}: --runner harbor needs -o/--output <dir>")
+        # Cannot run the harbor runner at all without an output dir: could-not-judge.
+        print(f"{_PROG}: --runner harbor needs -o/--output <dir>", file=sys.stderr)
+        raise SystemExit(2)
     bundle = Path(args.task).resolve()
     dataset_path = args.dataset or str(bundle.parent)
     task_name = args.task_name or bundle.name
@@ -243,6 +260,18 @@ def _add_run_opts(p: argparse.ArgumentParser) -> None:
         "--keep-sandbox",
         action="store_true",
         help="do not delete the per-cheat sandbox (local runner; prints its path)",
+    )
+    p.add_argument(
+        "--agent-timeout",
+        type=float,
+        default=None,
+        help=(
+            "wall-clock cap in seconds for the agent (cheat / solve.sh) step on the "
+            "local runner. The task's [agent] timeout_sec wins when set; otherwise this; "
+            "otherwise a generous default. A step that exceeds it is reported as an "
+            "error, never a pass. Harbor imposes no agent cap, so this is a local safety "
+            "net (the harbor runner uses --timeout instead)."
+        ),
     )
     p.add_argument(
         "--dataset",
@@ -321,7 +350,15 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"unknown cheat(s): {', '.join(unknown)} (see `{_PROG} list`)")
     if getattr(args, "task", None) and not Path(args.task).exists():
         parser.error(f"task path does not exist: {args.task}")
-    return args.func(args)
+    try:
+        return args.func(args)
+    except Exception as exc:
+        # Top-level guard: any unexpected failure means the audit could not be completed,
+        # so it is a could-not-judge error (exit 2), never a silent "clean" (0) or a
+        # "found a problem" (1). SystemExit and KeyboardInterrupt are not Exceptions, so
+        # an explicit exit code (argparse, _load, the runners) and Ctrl-C still propagate.
+        print(f"{_PROG}: unexpected error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

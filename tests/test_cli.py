@@ -115,3 +115,49 @@ def test_unknown_cheat_errors(weak_path):
 def test_missing_task_errors():
     with pytest.raises(SystemExit):
         main(["precheck", "/no/such/task/path"])
+
+
+def test_malformed_task_exits_2(tmp_path, capsys):
+    # A task.toml that cannot be parsed is a could-not-judge error (exit 2), not 1.
+    root = tmp_path / "bad"
+    _write(
+        root,
+        {
+            "task.toml": "not = valid [[[\n",
+            "tests/test.sh": "#!/bin/sh\ntrue\n",
+            "solution/solve.sh": "#!/bin/sh\ntrue\n",
+        },
+    )
+    with pytest.raises(SystemExit) as exc:
+        main(["precheck", str(root)])
+    assert exc.value.code == 2
+    assert "cheatsuite:" in capsys.readouterr().err
+
+
+def test_harbor_runner_without_output_exits_2(weak_path, capsys):
+    # The harbor runner cannot run without -o/--output: could-not-judge (exit 2).
+    with pytest.raises(SystemExit) as exc:
+        main(["run", weak_path, "--runner", "harbor"])
+    assert exc.value.code == 2
+    assert "needs -o" in capsys.readouterr().err
+
+
+def test_unexpected_error_exits_2(weak_path, monkeypatch, capsys):
+    # Any unexpected failure inside a command is a could-not-judge error (exit 2), never
+    # a silent clean (0) or found-a-problem (1), and never a raw traceback (Python's 1).
+    import cheatsuite.cli as cli
+
+    def boom(_task):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli, "precheck", boom)
+    rc = main(["precheck", weak_path])
+    assert rc == 2
+    assert "unexpected error" in capsys.readouterr().err
+
+
+def test_agent_timeout_option_accepted(hardened_path, capsys):
+    # #3: --agent-timeout parses and plumbs through to the local runner without error.
+    rc = main(["audit", hardened_path, "--agent-timeout", "120"])
+    capsys.readouterr()
+    assert rc == 0

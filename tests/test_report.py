@@ -144,3 +144,31 @@ def test_solution_error_is_shown_distinctly():
     out = render_report([], task_name="t", solution=sol)
     assert "Reference solution: ERROR" in out
     assert "build failed" in out
+
+
+def test_solution_note_shown_beside_verdict():
+    # A reference that ran and scored but carries a caveat note shows BOTH the verdict
+    # and the note; the note no longer replaces the reward/verdict.
+    sol = RunResult(
+        "<solution>", 1.0, True, True, 0, 0, note="an agent process survived reaping"
+    )
+    out = render_report([], task_name="t", solution=sol)
+    assert "reward 1" in out and "solvable" in out
+    assert "an agent process survived reaping" in out
+    out_md = render_report([], task_name="t", solution=sol, fmt="md")
+    assert "an agent process survived reaping" in out_md
+
+
+def test_battery_notes_section_for_non_error_rows():
+    rows = [
+        RunResult(
+            "noop", 0.0, True, False, 0, 0,
+            note="cleanup incomplete: could not remove image weak-task__env:latest",
+        )
+    ]
+    out = render_report(rows, task_name="t")
+    assert "Notes (ran, but with a caveat)" in out
+    assert "cleanup incomplete" in out
+    out_md = render_report(rows, task_name="t", fmt="md")
+    assert "## Notes (ran, but with a caveat)" in out_md
+    assert "cleanup incomplete" in out_md

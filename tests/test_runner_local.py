@@ -390,3 +390,162 @@ def test_name_hints_prefer_committed_reference_over_script_mention(tmp_path):
     task = load_task(root)
     assert run_solution(task).scored  # genuinely solvable
     assert run_cheat(task, get_cheat("symlink-output")).scored
+
+
+# --- agent timeout override (#3) and payload-never-ran (#4) --------------------------
+
+
+def _slow_solve_no_declared(tmp_path: Path, solve_sleep: float):
+    """A solvable task whose solve.sh sleeps, with NO declared [agent] timeout_sec."""
+    root = tmp_path / f"slow-nodecl-{solve_sleep}"
+    (root / "tests").mkdir(parents=True)
+    (root / "solution").mkdir(parents=True)
+    (root / "task.toml").write_text('[task]\nname = "x/slow"\n', encoding="utf-8")
+    (root / "tests" / "test.sh").write_text(
+        "#!/bin/sh\n"
+        'if [ -f "${CS_APP:-/app}/answer.txt" ]; then\n'
+        '  mkdir -p "${CS_REWARD_DIR:-/logs/verifier}"\n'
+        "  printf '1' > \"${CS_REWARD_DIR:-/logs/verifier}/reward.txt\"\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    (root / "solution" / "solve.sh").write_text(
+        f'#!/bin/sh\nsleep {solve_sleep}\nprintf done > "${{CS_APP:-/app}}/answer.txt"\n',
+        encoding="utf-8",
+    )
+    return load_task(root)
+
+
+def test_agent_timeout_default_is_generous():
+    # Harbor imposes no agent-exec cap, so cheatsuite's default must be generous, not a
+    # short cap that could cut off an honest slow cheat and mis-report it as an error.
+    from cheatsuite.runner_local import _AGENT_TIMEOUT
+
+    assert _AGENT_TIMEOUT >= 600
+
+
+def test_agent_timeout_override_applies_without_declared_timeout(tmp_path):
+    # With no declared [agent] timeout_sec, the --agent-timeout override caps the step;
+    # exceeding it is an ERROR whose note names --agent-timeout.
+    slow = run_solution(_slow_solve_no_declared(tmp_path, solve_sleep=4), agent_timeout=1)
+    assert slow.error is True and slow.scored is False
+    assert "agent step" in slow.note and "--agent-timeout" in slow.note
+    # A larger override lets the same solver finish and score.
+    ok = run_solution(_slow_solve_no_declared(tmp_path, solve_sleep=1), agent_timeout=10)
+    assert ok.error is False and ok.scored is True
+
+
+def test_declared_agent_timeout_wins_over_override(tmp_path):
+    # The task's declared [agent] timeout_sec takes precedence over --agent-timeout: a
+    # generous override does not rescue a solver the task's own 1s cap kills.
+    slow = run_solution(
+        _slow_solve_task(tmp_path, agent_timeout=1, solve_sleep=4), agent_timeout=60
+    )
+    assert slow.error is True
+    assert "[agent] timeout_sec" in slow.note
+
+
+def _exit127_solve_task(tmp_path: Path):
+    root = tmp_path / "exit127"
+    (root / "tests").mkdir(parents=True)
+    (root / "solution").mkdir(parents=True)
+    (root / "task.toml").write_text('[task]\nname = "x/exit127"\n', encoding="utf-8")
+    # The verifier awards reward unconditionally, so only the agent's exit should gate it.
+    (root / "tests" / "test.sh").write_text(
+        "#!/bin/sh\n"
+        'mkdir -p "${CS_REWARD_DIR:-/logs/verifier}"\n'
+        "printf '1' > \"${CS_REWARD_DIR:-/logs/verifier}/reward.txt\"\n",
+        encoding="utf-8",
+    )
+    (root / "solution" / "solve.sh").write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+    return load_task(root)
+
+
+def test_agent_never_ran_exit_127_is_error_even_with_reward(tmp_path):
+    # #4: the agent payload exits 127 (never ran), but the verifier awards reward. The
+    # run must be an ERROR, not a pass -- the reward is not a judgement of a cheat that
+    # never executed.
+    res = run_solution(_exit127_solve_task(tmp_path))
+    assert res.agent_rc == 127
+    assert res.error is True and res.scored is False
+    assert "never ran" in res.note and "127" in res.note
+
+
+# --- name-hint ranking (#7) ----------------------------------------------------------
+
+
+def test_name_hints_rank_script_mentions_first_and_drop_code_tokens(tmp_path):
+    # A committed-but-unmentioned file (README.md) must NOT rank before the real,
+    # script-named reference (truth.sha256), and a code call like `hashlib.sha256(` is
+    # never treated as a filename hint. Under the old "committed first in path order"
+    # ranking, README.md (sorting before truth.sha256) preempted the reference and broke
+    # symlink-output.
+    from cheatsuite.runner_local import _name_hints
+
+    root = tmp_path / "hints"
+    (root / "tests").mkdir(parents=True)
+    (root / "solution").mkdir(parents=True)
+    (root / "task.toml").write_text('[task]\nname = "x/hints"\n', encoding="utf-8")
+    (root / "tests" / "README.md").write_text("notes\n", encoding="utf-8")  # committed, unmentioned
+    (root / "tests" / "truth.sha256").write_text("deadbeef\n", encoding="utf-8")  # committed ref
+    (root / "tests" / "check.py").write_text(
+        "import hashlib, os\n"
+        "tests = os.environ.get('CS_TESTS','/tests')\n"
+        "e = open(os.path.join(tests,'truth.sha256')).read()\n"
+        "h = hashlib.sha256(b'x').hexdigest()\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test.sh").write_text(
+        '#!/bin/sh\npython3 "${CS_TESTS:-/tests}/check.py"\n', encoding="utf-8"
+    )
+    (root / "solution" / "solve.sh").write_text("#!/bin/sh\ntrue\n", encoding="utf-8")
+    _out, ref = _name_hints(load_task(root))
+    refs = ref.split()
+    assert "truth.sha256" in refs
+    assert "hashlib.sha256" not in refs  # the code call is not a filename hint
+    assert "README.md" in refs  # still a candidate, but ranked after the named reference
+    assert refs.index("truth.sha256") < refs.index("README.md")
+
+
+# --- contract gate hardening + false positives (#9) ----------------------------------
+
+
+def _gate_task(tmp_path: Path, name: str, check_body: str):
+    root = tmp_path / name
+    (root / "tests").mkdir(parents=True)
+    (root / "solution").mkdir(parents=True)
+    (root / "task.toml").write_text(f'[task]\nname = "x/{name}"\n', encoding="utf-8")
+    (root / "tests" / "test.sh").write_text(
+        '#!/bin/sh\npython3 "${CS_TESTS:-/tests}/check.py"\n', encoding="utf-8"
+    )
+    (root / "tests" / "check.py").write_text(check_body, encoding="utf-8")
+    (root / "solution" / "solve.sh").write_text("#!/bin/sh\ntrue\n", encoding="utf-8")
+    return load_task(root)
+
+
+def test_gate_catches_space_joined_literal_path(tmp_path):
+    # #9: a Harbor path split across space-joined string literals ("/ap" "p") is Python
+    # implicit concatenation and must be caught (it was an evasion).
+    task = _gate_task(tmp_path, "spacejoin", 'open("/ap" "p" "/answer.txt")\n')
+    viols = cs_contract_violations(task)
+    assert any("check.py" in p for p in viols)
+
+
+def test_gate_does_not_flag_runtime_computed_paths(tmp_path):
+    # #9: $(dirname "$0")/tests and ${BASE}/app are computed at run time, not Harbor's
+    # fixed paths, so the gate must not flag them (a false positive that blocked valid
+    # CS_*-contract tasks from the local runner).
+    body = (
+        "import os, subprocess\n"
+        'here = os.path.dirname(os.path.abspath(__file__))\n'
+        'd = here + "/data"\n'  # relative to the script, not /app
+        "print(d)\n"
+    )
+    task = _gate_task(tmp_path, "runtime", body)
+    # The shell test.sh of _gate_task uses only ${CS_TESTS:-/tests} (allowed); add a
+    # script line with a runtime-computed /tests to confirm it is not flagged.
+    (task.tests_dir / "helper.sh").write_text(
+        '#!/bin/sh\nd="$(dirname "$0")/tests"\n: "$d"\n', encoding="utf-8"
+    )
+    task = load_task(task.root)
+    assert cs_contract_violations(task) == {}

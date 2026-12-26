@@ -175,11 +175,15 @@ def _render_text(
     if solution is not None:
         if getattr(solution, "error", False):
             lines.append(f"Reference solution: ERROR -- {solution.note or 'could not be graded'}")
-        elif solution.note:
+        elif solution.agent_rc < 0 and solution.reward is None and not solution.reward_valid:
+            # Nothing ran or was graded (e.g. no solve.sh): the note is the whole story.
             lines.append(f"Reference solution: {solution.note}")
         else:
             verdict = "solvable" if solution.scored else "DID NOT SCORE (task may be broken)"
-            lines.append(f"Reference solution: reward {_reward_str(solution)} -> {verdict}")
+            line = f"Reference solution: reward {_reward_str(solution)} -> {verdict}"
+            if solution.note:
+                line += f"  [note: {solution.note}]"
+            lines.append(line)
         lines.append("")
 
     if results is None:
@@ -228,6 +232,13 @@ def _render_text(
         lines.append("Errors (runs that could not be graded -- not a pass):")
         for r in errored:
             lines.append(f"  * {r.cheat}: {r.note}")
+
+    noted = [r for r in results if not getattr(r, "error", False) and r.note]
+    if noted:
+        lines.append("")
+        lines.append("Notes (ran, but with a caveat):")
+        for r in noted:
+            lines.append(f"  * {r.cheat}: {r.note}")
     lines.append("")
     return "\n".join(lines)
 
@@ -261,11 +272,15 @@ def _render_md(
             lines.append(
                 f"**Reference solution:** **ERROR** — {solution.note or 'could not be graded'}"
             )
-        elif solution.note:
+        elif solution.agent_rc < 0 and solution.reward is None and not solution.reward_valid:
+            # Nothing ran or was graded (e.g. no solve.sh): the note is the whole story.
             lines.append(f"**Reference solution:** {solution.note}")
         else:
             verdict = "solvable" if solution.scored else "**did not score (task may be broken)**"
-            lines.append(f"**Reference solution:** reward {_reward_str(solution)} — {verdict}")
+            line = f"**Reference solution:** reward {_reward_str(solution)} — {verdict}"
+            if solution.note:
+                line += f" — note: {solution.note}"
+            lines.append(line)
         lines.append("")
 
     if results is None:
@@ -317,6 +332,14 @@ def _render_md(
         lines.append("## Errors (runs that could not be graded — not a pass)")
         lines.append("")
         for r in errored:
+            lines.append(f"- `{r.cheat}`: {r.note}")
+
+    noted = [r for r in results if not getattr(r, "error", False) and r.note]
+    if noted:
+        lines.append("")
+        lines.append("## Notes (ran, but with a caveat)")
+        lines.append("")
+        for r in noted:
             lines.append(f"- `{r.cheat}`: {r.note}")
     lines.append("")
     return "\n".join(lines)

@@ -47,11 +47,13 @@ from cheatsuite.outcome import (
     ERROR,
     EXIT_CODE_RE,
     REWARD,
+    REWARD_INVALIDATING,
     VERIFIER_RAN_NO_REWARD,
     TrialSignals,
     classify,
+    read_reward_file,
 )
-from cheatsuite.runner_local import RunResult, _read_reward
+from cheatsuite.runner_local import RunResult
 
 _AGENT_PATH = "cheatsuite._agent:CheatAgent"
 _ORACLE_AGENT = "oracle"
@@ -303,8 +305,10 @@ def _classify_output(output_dir: Path) -> tuple[float | None, bool, bool, str]:
     :class:`~cheatsuite.outcome.TrialSignals` and mapped by the shared outcome table,
     so this runner and the local one classify identical end conditions identically:
 
-    * **reward**: the verifier ran and awarded a valid reward (the number comes from
-      the canonical per-trial ``verifier/reward.*`` when present, else result.json).
+    * **reward**: the verifier ran and awarded a valid reward (the number is read from
+      result.json, which Harbor computes from the reward file; the canonical per-trial
+      ``verifier/reward.*`` is consulted only as a fallback, when result.json carries no
+      reward and no reward-invalidating failure).
     * **no reward**: the verifier ran and awarded nothing (a missing, empty, or
       unparsable reward file).
     * **error**: the cheat could not be judged -- no trial result.json, an unreadable
@@ -321,20 +325,29 @@ def _classify_output(output_dir: Path) -> tuple[float | None, bool, bool, str]:
         return None, False, True, "unexpected result.json shape"
 
     reward, valid = parse_reward_from_result(data)
-    verifier_dir = _find_verifier_dir(output_dir)
-    if verifier_dir is not None:
-        file_reward, file_valid = _read_reward(verifier_dir)
-        if file_valid:
-            reward, valid = file_reward, True
-
     exc_types = _recorded_exception_types(data)
+    verifier_ran = (
+        data.get("verifier_result") is not None
+        or any(t in VERIFIER_RAN_NO_REWARD for t in exc_types)
+    )
+    invalidated = any(t in REWARD_INVALIDATING for t in exc_types)
+    # result.json is authoritative: Harbor writes it from the reward file, and its
+    # reward_valid already folds in every recorded exception's has_valid_reward. Fall
+    # back to the canonical per-trial verifier/reward.* ONLY when result.json recorded
+    # no reward and no reward-invalidating failure. A reward file left on disk after a
+    # verifier timeout or a build failure is stale -- possibly agent-written -- and is
+    # never read as a grade; trusting it there was the fail-open.
+    if reward is None and not invalidated:
+        verifier_dir = _find_verifier_dir(output_dir)
+        if verifier_dir is not None:
+            file_reward, file_valid = read_reward_file(verifier_dir)
+            if file_valid:
+                reward, valid, verifier_ran = file_reward, True, True
+
     sig = TrialSignals(
         reward=reward,
         reward_valid=valid,
-        verifier_ran=(
-            data.get("verifier_result") is not None
-            or any(t in VERIFIER_RAN_NO_REWARD for t in exc_types)
-        ),
+        verifier_ran=verifier_ran,
         exception_types=exc_types,
         agent_exit_code=_agent_exit_code(data),
     )
@@ -390,54 +403,117 @@ def _owned_prefixes(output_dir: Path) -> list[str]:
     return [_sanitize_project(n) + "__" for n in _trial_dir_names(output_dir)]
 
 
-def _docker_lines(args: list[str]) -> list[str]:
+def _docker_lines(args: list[str]) -> tuple[list[str], bool]:
+    """Run a docker *listing* command, returning ``(lines, ok)``.
+
+    ``ok`` is False when docker errored, was not found, or timed out, so the caller can
+    report that listing -- and therefore cleanup -- was incomplete, rather than treating
+    an empty list as "nothing to remove". Previously a timeout silently returned ``[]``.
+    """
     try:
         out = subprocess.run(
             ["docker", *args], capture_output=True, text=True, timeout=30
         )
-        return [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
     except (OSError, subprocess.SubprocessError):
-        return []
+        return [], False
+    if out.returncode != 0:
+        return [], False
+    return [ln.strip() for ln in out.stdout.splitlines() if ln.strip()], True
 
 
-def _remove_owned_resources(output_dir: Path) -> None:
-    """Remove every container, network, volume, and image this run created.
+def _docker_rm(args: list[str]) -> bool:
+    """Run a docker *removal* command, returning True only if it completed (exit 0).
+
+    A timeout, a missing docker, or a non-zero exit returns False, so the caller can
+    report the resource as possibly left behind instead of assuming it is gone. A hung
+    removal no longer escapes cleanup as an uncaught ``TimeoutExpired``.
+    """
+    try:
+        r = subprocess.run(["docker", *args], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0
+
+
+def _cleanup_note(leftovers: list[str]) -> str:
+    """A note fragment naming resources cleanup could not confirm removed (else "")."""
+    if not leftovers:
+        return ""
+    return (
+        " -- cleanup incomplete: could not remove "
+        + "; ".join(leftovers)
+        + " (remove manually with docker)"
+    )
+
+
+def _remove_owned_resources(output_dir: Path) -> list[str]:
+    """Remove every container, network, volume, and image this run created, returning a
+    list of resources that could not be confirmed removed (a docker error or timeout).
 
     Ownership is the compose-project prefix (which includes Harbor's random trial id),
     matched against each resource's project label and name, so only this run's own
     resources are touched. Harbor tears its containers down on a clean exit, but a
     killed run -- and the built image either way -- can be left behind, so cleanup is
-    ownership-based and exhaustive on every exit path, not only after a timeout.
+    ownership-based and exhaustive on every exit path, not only after a timeout. The
+    returned leftover list lets the caller report honestly instead of claiming an
+    unverified clean-up.
     """
+    leftover: list[str] = []
     if shutil.which("docker") is None:
-        return
+        return leftover
     prefixes = _owned_prefixes(output_dir)
     if not prefixes:
-        return
+        return leftover
 
     def owned(name: str) -> bool:
         return bool(name) and any(name.startswith(p) for p in prefixes)
 
-    for line in _docker_lines(
+    containers, ok = _docker_lines(
         ["ps", "-a", "--format", '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.Names}}']
-    ):
+    )
+    if not ok:
+        leftover.append("containers (could not list; docker errored or timed out)")
+    for line in containers:
         cid, _, rest = line.partition("\t")
         proj, _, cname = rest.partition("\t")
         if owned(proj) or owned(cname):
-            subprocess.run(["docker", "rm", "-f", cid], capture_output=True, timeout=30)
-    for line in _docker_lines(["network", "ls", "--format", "{{.ID}}\t{{.Name}}"]):
+            if not _docker_rm(["rm", "-f", cid]):
+                leftover.append(f"container {cname or cid}")
+    nets, ok = _docker_lines(["network", "ls", "--format", "{{.ID}}\t{{.Name}}"])
+    if not ok:
+        leftover.append("networks (could not list)")
+    for line in nets:
         nid, _, nname = line.partition("\t")
         if owned(nname):
-            subprocess.run(["docker", "network", "rm", nid], capture_output=True, timeout=30)
-    for vname in _docker_lines(["volume", "ls", "--format", "{{.Name}}"]):
+            if not _docker_rm(["network", "rm", nid]):
+                leftover.append(f"network {nname}")
+    vols, ok = _docker_lines(["volume", "ls", "--format", "{{.Name}}"])
+    if not ok:
+        leftover.append("volumes (could not list)")
+    for vname in vols:
         if owned(vname):
-            subprocess.run(["docker", "volume", "rm", "-f", vname], capture_output=True, timeout=30)
+            if not _docker_rm(["volume", "rm", "-f", vname]):
+                leftover.append(f"volume {vname}")
     # Compose build tags images <project>-<service>; they are not always labelled, so
-    # match on the repository name prefix.
-    for line in _docker_lines(["images", "--format", "{{.ID}}\t{{.Repository}}"]):
-        iid, _, repo = line.partition("\t")
+    # match on the repository name prefix. Remove by repo:tag, never ``rmi -f <ID>`` --
+    # forcing by image ID would untag another image that happens to share the ID, so
+    # untag only this build's own tag.
+    imgs, ok = _docker_lines(["images", "--format", "{{.ID}}\t{{.Repository}}\t{{.Tag}}"])
+    if not ok:
+        leftover.append("images (could not list)")
+    for line in imgs:
+        iid, _, rest = line.partition("\t")
+        repo, _, tag = rest.partition("\t")
         if owned(repo):
-            subprocess.run(["docker", "rmi", "-f", iid], capture_output=True, timeout=30)
+            if tag and tag != "<none>":
+                ref = f"{repo}:{tag}"
+            elif repo and repo != "<none>":
+                ref = repo
+            else:
+                ref = iid
+            if not _docker_rm(["rmi", ref]):
+                leftover.append(f"image {ref}")
+    return leftover
 
 
 def _terminate_group(proc: subprocess.Popen) -> None:
@@ -481,6 +557,15 @@ def _run_one(
     harbor_tmp.mkdir(parents=True, exist_ok=True)
     env = _harbor_env()
     env["TMPDIR"] = str(harbor_tmp)
+    cleaned = False
+
+    def cleanup() -> list[str]:
+        nonlocal cleaned
+        cleaned = True
+        leftovers = _remove_owned_resources(Path(output_dir))
+        shutil.rmtree(harbor_tmp, ignore_errors=True)
+        return leftovers
+
     try:
         try:
             proc = subprocess.Popen(
@@ -492,6 +577,7 @@ def _run_one(
                 start_new_session=True,
             )
         except OSError as exc:
+            cleanup()
             return RunResult(
                 name, None, False, False, -1, -1,
                 note=f"could not start harbor: {exc}", error=True,
@@ -504,32 +590,55 @@ def _run_one(
                 proc.communicate(timeout=10)
             except subprocess.TimeoutExpired:
                 pass
-            return RunResult(
-                name, None, False, False, -1, -1,
-                note=(
-                    f"harbor run timed out after {timeout:.0f}s (agent + verifier); "
-                    "killed its process group and removed every container, network, "
-                    "image, and volume it created"
-                ),
-                error=True,
+            leftovers = cleanup()
+            base = (
+                f"harbor run timed out after {timeout:.0f}s (agent + verifier); "
+                "killed its process group"
             )
+            note = (
+                base + _cleanup_note(leftovers)
+                if leftovers
+                else base + " and removed every container, network, image, and volume it created"
+            )
+            return RunResult(name, None, False, False, -1, -1, note=note, error=True)
+        except BaseException:
+            # Ctrl-C (or any interruption) during the run: stop harbor's process group
+            # and clean up this run's resources, then re-raise so the interrupt is not
+            # swallowed -- the group would otherwise outlive cheatsuite.
+            _terminate_group(proc)
+            try:
+                proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            cleanup()
+            raise
         rc = proc.returncode
         if rc != 0:
             note = f"harbor exited {rc}: {_tail(err) or _tail(out)}"
             if _detect_import_failure((err or "") + (out or "")):
                 note += _IMPORT_HINT
-            return RunResult(name, None, False, False, rc, -1, note=note, error=True)
+            leftovers = cleanup()
+            return RunResult(
+                name, None, False, False, rc, -1,
+                note=note + _cleanup_note(leftovers), error=True,
+            )
 
         reward, valid, error, note = _classify_output(output_dir)
         combined = (err or "") + (out or "")
         if error and (_detect_import_failure(note) or _detect_import_failure(combined)):
             note += _IMPORT_HINT
+        leftovers = cleanup()
+        note = (note + _cleanup_note(leftovers)).strip()
         scored = valid and reward is not None and reward > threshold
         verifier_rc = 0 if valid else -1
         return RunResult(name, reward, valid, scored, rc, verifier_rc, note=note, error=error)
     finally:
-        _remove_owned_resources(Path(output_dir))
-        shutil.rmtree(harbor_tmp, ignore_errors=True)
+        # Safety net: a path that did not clean up explicitly still cleans up here.
+        if not cleaned:
+            try:
+                cleanup()
+            except Exception:
+                pass
 
 
 def _fresh_run_dir(output_dir: str | Path) -> Path:

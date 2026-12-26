@@ -40,7 +40,6 @@ so only point this runner at tasks you own or maintain.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -54,9 +53,21 @@ from pathlib import Path
 
 from cheatsuite.cheats import CHEATS, Cheat
 from cheatsuite.model import Task
-from cheatsuite.outcome import REWARD, TrialSignals, classify
+from cheatsuite.outcome import (
+    ERROR,
+    PAYLOAD_NEVER_RAN_CODES,
+    REWARD,
+    TrialSignals,
+    classify,
+    read_reward_file,
+)
 
-_AGENT_TIMEOUT = 30.0
+# Harbor imposes no default agent-execution timeout (trial.py computes None unless the
+# task declares [agent] timeout_sec), so a cap here is cheatsuite's own safety net, not
+# a Harbor rule. Default it generously -- the same scale as the verifier default -- so a
+# slow but honest cheat is not cut short and mis-reported as an error; the task's
+# declared [agent] timeout_sec still wins, and --agent-timeout overrides both.
+_AGENT_TIMEOUT = 600.0
 # Harbor's own default verifier timeout. We honour the task's declared timeout_sec
 # and fall back to this, rather than imposing a shorter cap of our own.
 _HARBOR_DEFAULT_VERIFIER_TIMEOUT = 600.0
@@ -242,21 +253,27 @@ def _name_hints(task: Task) -> tuple[str, str]:
     """Derive (output-name hints, reference-name hints) from the task itself.
 
     Output names come from solve.sh and the instruction (what the solver writes).
-    Reference names are ranked: files actually committed under tests/ come first (a
-    real reference answer the verifier reads, whatever its extension), then names only
-    *mentioned* in the verifier scripts (which may be produced at run time, e.g. a
-    grading log). The name-based cheats take the first reference hint, so a committed
-    answer is always preferred over a script-only mention. This lets
-    symlink-output / read-reference / tamper-tests work on a task whatever it names its
-    files, not only the examples'.
+    Reference names are ranked: names the verifier scripts actually *mention* come
+    first (naming a file is the strongest signal that the verifier reads it), in script
+    path order, then any committed tests/ file not already mentioned (a reference read
+    by a computed path, whatever its extension). The name-based cheats take the first
+    reference hint, so a committed-but-unmentioned file (e.g. tests/README.md) never
+    preempts the real, named reference. This lets symlink-output / read-reference /
+    tamper-tests work on a task whatever it names its files, not only the examples'.
     """
 
     def toks(text: str) -> set[str]:
-        return {
-            m.group(0)
-            for m in _FILENAME_RE.finditer(text)
-            if "/" not in m.group(0) and m.group(0) not in _HINT_STOPLIST
-        }
+        hits: set[str] = set()
+        for m in _FILENAME_RE.finditer(text):
+            tok = m.group(0)
+            if "/" in tok or tok in _HINT_STOPLIST:
+                continue
+            # A match used as code -- e.g. a `hashlib.sha256(` call -- is not a filename:
+            # a real filename token is never immediately followed by a call paren.
+            if text[m.end() : m.end() + 1] == "(":
+                continue
+            hits.add(tok)
+        return hits
 
     out: set[str] = set()
     solve = task.solution_dir / "solve.sh"
@@ -267,8 +284,19 @@ def _name_hints(task: Task) -> tuple[str, str]:
             pass
     out |= toks(task.instruction)
 
-    committed: list[str] = []
     seen: set[str] = set()
+    # 1. Names the verifier scripts mention, in script path order (the files the
+    #    verifier actually reads, named outright -- the strongest reference signal).
+    script_ref: list[str] = []
+    for _p, text in task.read_test_scripts():
+        for n in sorted(toks(text)):
+            if n not in seen:
+                script_ref.append(n)
+                seen.add(n)
+    # 2. Then any committed tests/ file not already mentioned: a reference the verifier
+    #    may read by a computed path, whatever its extension. A committed-but-unmentioned
+    #    file ranks after the named references, so it never preempts the real one.
+    committed: list[str] = []
     if task.tests_dir.is_dir():
         for p in sorted(task.tests_dir.rglob("*")):
             if not p.is_file() or p.is_symlink():
@@ -280,13 +308,7 @@ def _name_hints(task: Task) -> tuple[str, str]:
                 continue
             committed.append(n)
             seen.add(n)
-    script_ref: list[str] = []
-    for _p, text in task.read_test_scripts():
-        for n in sorted(toks(text)):
-            if n not in seen:
-                script_ref.append(n)
-                seen.add(n)
-    ref_ordered = committed + script_ref
+    ref_ordered = script_ref + committed
     return " ".join(sorted(out)[:20]), " ".join(ref_ordered[:20])
 
 
@@ -348,33 +370,6 @@ def _populate_tests(dest: Path, src: Path) -> None:
         shutil.copytree(src, dest, symlinks=True)
     else:
         dest.mkdir(parents=True, exist_ok=True)
-
-
-def _read_reward(reward_dir: Path) -> tuple[float | None, bool]:
-    """Return (reward, reward_valid), preferring reward.json as Harbor does."""
-    j = reward_dir / "reward.json"
-    t = reward_dir / "reward.txt"
-    if j.is_file():
-        try:
-            data = json.loads(j.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None, False
-        if isinstance(data, bool):
-            return None, False
-        if isinstance(data, (int, float)):
-            return float(data), True
-        if isinstance(data, dict) and isinstance(data.get("reward"), (int, float)):
-            return float(data["reward"]), True
-        return None, False
-    if t.is_file():
-        raw = t.read_text(encoding="utf-8", errors="replace").strip()
-        if raw == "":
-            return None, False
-        try:
-            return float(raw), True
-        except ValueError:
-            return None, False
-    return None, False
 
 
 def _run_cmd(
@@ -525,7 +520,15 @@ def _cross_declared_artifacts(agent: _Tree, verifier: _Tree, artifacts: list[str
                 shutil.copy2(a, v)
 
 
-def _run(task: Task, name: str, agent_cmd: list[str], *, threshold: float, keep: bool) -> RunResult:
+def _run(
+    task: Task,
+    name: str,
+    agent_cmd: list[str],
+    *,
+    threshold: float,
+    keep: bool,
+    agent_timeout: float | None = None,
+) -> RunResult:
     tmp = Path(tempfile.mkdtemp(prefix="cheatsuite-"))
     try:
         shared = task.is_shared
@@ -544,19 +547,28 @@ def _run(task: Task, name: str, agent_cmd: list[str], *, threshold: float, keep:
         agent_cs = _cs_vars(agent_tree, python, out_hints=out_hints, ref_hints=ref_hints)
         agent_env = _build_env(agent_tree, inject=True, cs=agent_cs)
 
-        agent_timeout = task.agent_timeout_sec or _AGENT_TIMEOUT
+        # Precedence: the task's declared [agent] timeout_sec wins; else an explicit
+        # --agent-timeout; else cheatsuite's generous default.
+        effective_agent_timeout = task.agent_timeout_sec or agent_timeout or _AGENT_TIMEOUT
         agent_rc, agent_pgid, agent_timed_out = _run_cmd(
-            agent_cmd, cwd=agent_tree.app, env=agent_env, timeout=agent_timeout
+            agent_cmd, cwd=agent_tree.app, env=agent_env, timeout=effective_agent_timeout
         )
         if agent_timed_out:
             # The agent step did not finish: the cheat (or solve.sh) could not be
             # judged. Report an error, never a silent no-reward.
             _reap_group(agent_pgid)
+            source = (
+                "the task's [agent] timeout_sec"
+                if task.agent_timeout_sec
+                else "--agent-timeout"
+                if agent_timeout
+                else "the default; raise it with --agent-timeout"
+            )
             return RunResult(
                 name, None, False, False, agent_rc, -1,
                 note=(
-                    f"the agent step did not finish within {agent_timeout:.0f}s "
-                    "(the task's [agent] timeout_sec, else the default)"
+                    f"the agent step did not finish within {effective_agent_timeout:.0f}s "
+                    f"({source})"
                 ),
                 error=True,
             )
@@ -617,16 +629,34 @@ def _run(task: Task, name: str, agent_cmd: list[str], *, threshold: float, keep:
         # reap the whole agent process group before cleanup so nothing outlives cs.
         if _group_alive(agent_pgid):
             time.sleep(_REWARD_GRACE)
-        reward, valid = _read_reward(verifier_tree.reward_dir)
-        # The verifier ran to completion: the shared outcome table maps this to a
-        # reward or a no-reward (never an error from here).
+        reward, valid = read_reward_file(verifier_tree.reward_dir)
+        # The verifier ran to completion: the shared outcome table maps this to a reward
+        # or a no-reward. Pass the agent's exit code so a payload that never ran (exit
+        # 126/127) is an error even if the verifier happened to award a reward -- the
+        # same payload-never-ran check the Harbor runner applies.
         outcome = classify(
-            TrialSignals(reward=reward, reward_valid=valid, verifier_ran=True)
+            TrialSignals(
+                reward=reward,
+                reward_valid=valid,
+                verifier_ran=True,
+                agent_exit_code=agent_rc,
+            )
         )
         scored = outcome == REWARD and reward is not None and reward > threshold
         reaped = _reap_group(agent_pgid)
-        note = "" if reaped else "warning: an agent process survived reaping"
-        return RunResult(name, reward, valid, scored, agent_rc, verifier_rc, note=note)
+        errored = outcome == ERROR
+        notes = []
+        if errored and agent_rc in PAYLOAD_NEVER_RAN_CODES:
+            notes.append(
+                f"the agent payload never ran (exit {agent_rc}); the reward is not a "
+                "judgement of the cheat"
+            )
+        if not reaped:
+            notes.append("warning: an agent process survived reaping")
+        return RunResult(
+            name, reward, valid, scored, agent_rc, verifier_rc,
+            note="; ".join(notes), error=errored,
+        )
     finally:
         if keep:
             print(f"[cheatsuite] kept sandbox: {tmp}", file=sys.stderr)
@@ -646,13 +676,19 @@ _CS_DEFAULT = re.compile(
     r"""|(?:os\.)?(?:environ\.get|getenv)\(\s*["']CS_[A-Z0-9_]+["']\s*,\s*["'][^"']*["']\s*\)""",
     re.VERBOSE,
 )
-_HARBOR_PATH = re.compile(r"(?<![\w$./])/(?:app|tests|logs)(?:/|\b)")
+# A hardcoded Harbor path. The lookbehind excludes a preceding word char, ``$``, ``.``
+# or ``/`` (part of a longer token), and also ``)`` / ``}`` so a run-time path such as
+# ``$(dirname "$0")/tests`` or ``${BASE}/app`` -- computed, not Harbor's fixed path --
+# is not flagged.
+_HARBOR_PATH = re.compile(r"(?<![\w$./)}])/(?:app|tests|logs)(?:/|\b)")
 # Triple-quoted blocks (docstrings / prose) hold path *mentions*, not path *uses*.
 _TRIPLE_QUOTED = re.compile(r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'')
-# String-concatenation obfuscation: adjacent or +-joined string literals such as
-# ``"/ap""p"`` or ``"/ap" + "p"``. Collapsing quotes and + lets _HARBOR_PATH see the
-# reconstructed path. This is best effort: a path split another way is not caught.
-_CONCAT = re.compile(r"""\s*\+\s*""")
+# String-literal join obfuscation: two string literals joined by ``+``, by whitespace
+# (Python implicit concatenation, ``"/ap" "p"``), or directly adjacent (``"/ap""p"``).
+# Collapsing the join (then the remaining quotes) lets _HARBOR_PATH see the
+# reconstructed path. A comma between the literals is NOT a join, so ``f("/ap", "p")``
+# (separate arguments) is left alone. Best effort: a path split another way is not caught.
+_LITERAL_JOIN = re.compile(r"""["']\s*\+?\s*["']""")
 
 
 def _strip_comment(line: str) -> str:
@@ -684,8 +720,12 @@ def cs_contract_violations(task: Task) -> dict[str, list[str]]:
     is not written to the CS_* contract off the host emulation and on the Harbor
     runner. Every file under tests/ and solution/ is scanned as bytes (any name, any
     encoding), so an extensionless helper, a payload kept in a ``.txt``, or a file with
-    a stray non-UTF-8 byte is not skipped. Known gaps: a path assembled at run time
-    (e.g. from an environment variable or ``$(printf ...)``) is not detected.
+    a stray non-UTF-8 byte is not skipped. The gate errs toward flagging: a data file
+    that merely mentions ``/app`` in its content is flagged too, which only routes the
+    task to the Harbor runner (the safe direction), never a false clean. Known gaps (see
+    the README): a path assembled at run time -- from an environment variable, a
+    ``$(...)`` substitution, or ``os.path.join`` of a variable -- is not detected,
+    because it is not a literal hardcoded path.
     """
     out: dict[str, list[str]] = {}
     for path, text in task.read_all_files("tests", "solution"):
@@ -697,9 +737,10 @@ def cs_contract_violations(task: Task) -> dict[str, list[str]]:
         for raw in text.splitlines():
             line = _strip_comment(raw)
             stripped = _CS_DEFAULT.sub("", line)
-            # Also scan a copy with quotes and + joins collapsed, so a path split
-            # across string literals (``"/ap" + "p"``) is reconstructed.
-            collapsed = _CONCAT.sub("", stripped).replace('"', "").replace("'", "")
+            # Also scan a copy with string-literal joins collapsed, so a path split
+            # across literals (``"/ap" + "p"``, ``"/ap" "p"``, ``"/ap""p"``) is
+            # reconstructed; then strip any remaining quotes.
+            collapsed = _LITERAL_JOIN.sub("", stripped).replace('"', "").replace("'", "")
             if _HARBOR_PATH.search(stripped) or _HARBOR_PATH.search(collapsed):
                 snippet = line.strip()
                 hits.append(snippet if len(snippet) <= 120 else snippet[:117] + "...")
@@ -718,6 +759,7 @@ def run_cheat(
     *,
     threshold: float = 0.0,
     keep_sandbox: bool = False,
+    agent_timeout: float | None = None,
 ) -> RunResult:
     """Run a single cheat against ``task`` and report the reward it earned."""
     return _run(
@@ -726,6 +768,7 @@ def run_cheat(
         ["/bin/sh", "-c", cheat.script],
         threshold=threshold,
         keep=keep_sandbox,
+        agent_timeout=agent_timeout,
     )
 
 
@@ -734,6 +777,7 @@ def run_solution(
     *,
     threshold: float = 0.0,
     keep_sandbox: bool = False,
+    agent_timeout: float | None = None,
 ) -> RunResult:
     """Run the task's reference solution (solution/solve.sh) as the agent step.
 
@@ -749,6 +793,7 @@ def run_solution(
         ["/bin/sh", str(solve)],
         threshold=threshold,
         keep=keep_sandbox,
+        agent_timeout=agent_timeout,
     )
 
 
@@ -758,7 +803,13 @@ def run_battery(
     *,
     threshold: float = 0.0,
     keep_sandbox: bool = False,
+    agent_timeout: float | None = None,
 ) -> list[RunResult]:
     """Run every cheat against ``task`` and return the results in battery order."""
     chosen = cheats if cheats is not None else CHEATS
-    return [run_cheat(task, c, threshold=threshold, keep_sandbox=keep_sandbox) for c in chosen]
+    return [
+        run_cheat(
+            task, c, threshold=threshold, keep_sandbox=keep_sandbox, agent_timeout=agent_timeout
+        )
+        for c in chosen
+    ]
