@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cheatsuite"
-version = "0.1.0"
+version = "0.1.1"
 description = "A deterministic battery of cheating submissions that audits whether a Harbor-format benchmark task can be gamed without doing the work."
 readme = "README.md"
 requires-python = ">=3.10"

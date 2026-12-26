@@ -95,6 +95,11 @@ def test_read_reward_file_matches_harbor_checks(tmp_path):
     assert rj('{"reward": NaN}') == (None, False)
     assert rj('{"reward": 1, "detail": "ok"}') == (None, False)  # non-numeric value
     assert rj("not json") == (None, False)
+    assert rj("{}") == (None, False)  # an empty rewards object is not valid (Harbor)
+    # A finite integer too large for a float stays valid (Harbor keeps it as an int); it
+    # is clamped to a large finite float, never == 1, so it cannot spuriously pass.
+    r_huge, v_huge = rj('{"reward": ' + "1" + "0" * 400 + "}")
+    assert v_huge is True and r_huge is not None and r_huge > 1e307
     # Empty files are no reward (RewardFileEmptyError).
     assert rt("") == (None, False)
     assert rj("") == (None, False)

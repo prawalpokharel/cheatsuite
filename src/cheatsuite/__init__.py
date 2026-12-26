@@ -16,7 +16,7 @@ from cheatsuite.precheck import Finding, precheck
 from cheatsuite.report import render_report
 from cheatsuite.runner_local import RunResult, run_battery, run_cheat
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "CHEATS",

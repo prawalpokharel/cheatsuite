@@ -22,9 +22,9 @@ def _pkg_version() -> str:
         try:
             return version("cheatsuite")
         except PackageNotFoundError:
-            return "0.1.0"
+            return "0.1.1"
     except Exception:
-        return "0.1.0"
+        return "0.1.1"
 
 
 def _select_cheats(names: list[str] | None):

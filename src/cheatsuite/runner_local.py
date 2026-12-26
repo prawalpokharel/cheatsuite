@@ -253,13 +253,15 @@ def _name_hints(task: Task) -> tuple[str, str]:
     """Derive (output-name hints, reference-name hints) from the task itself.
 
     Output names come from solve.sh and the instruction (what the solver writes).
-    Reference names are ranked: names the verifier scripts actually *mention* come
-    first (naming a file is the strongest signal that the verifier reads it), in script
-    path order, then any committed tests/ file not already mentioned (a reference read
-    by a computed path, whatever its extension). The name-based cheats take the first
-    reference hint, so a committed-but-unmentioned file (e.g. tests/README.md) never
-    preempts the real, named reference. This lets symlink-output / read-reference /
-    tamper-tests work on a task whatever it names its files, not only the examples'.
+    Reference names are ranked in three tiers: a name the verifier scripts *mention* that
+    is also a committed tests/ file (the strongest signal, and a real file); then a
+    mentioned name that is not committed (a reference built at run time); then a committed
+    tests/ file the verifier does not name (read by a computed path, whatever its
+    extension). The name-based cheats take the first reference hint, so neither a
+    committed-but-unmentioned file (e.g. tests/README.md) nor a mis-parsed code token
+    (a ``hashlib.sha256`` reference is not a committed file) preempts the real, named,
+    committed reference. This lets symlink-output / read-reference / tamper-tests work on
+    a task whatever it names its files, not only the examples'.
     """
 
     def toks(text: str) -> set[str]:
@@ -285,30 +287,39 @@ def _name_hints(task: Task) -> tuple[str, str]:
     out |= toks(task.instruction)
 
     seen: set[str] = set()
-    # 1. Names the verifier scripts mention, in script path order (the files the
-    #    verifier actually reads, named outright -- the strongest reference signal).
+    # Names the verifier scripts mention, in script path order (naming a file is the
+    # strongest signal that the verifier reads it).
     script_ref: list[str] = []
     for _p, text in task.read_test_scripts():
         for n in sorted(toks(text)):
             if n not in seen:
                 script_ref.append(n)
                 seen.add(n)
-    # 2. Then any committed tests/ file not already mentioned: a reference the verifier
-    #    may read by a computed path, whatever its extension. A committed-but-unmentioned
-    #    file ranks after the named references, so it never preempts the real one.
-    committed: list[str] = []
+    # Committed tests/ files (a reference the verifier may read by a computed path,
+    # whatever its extension), excluding the reward files and code.
+    committed_names: list[str] = []
+    committed_set: set[str] = set()
     if task.tests_dir.is_dir():
         for p in sorted(task.tests_dir.rglob("*")):
             if not p.is_file() or p.is_symlink():
                 continue
             n = p.name
-            if n in _HINT_STOPLIST or n in seen or "." not in n:
+            if n in _HINT_STOPLIST or "." not in n or p.suffix.lower() in _CODE_SUFFIXES:
                 continue
-            if p.suffix.lower() in _CODE_SUFFIXES:
-                continue
-            committed.append(n)
-            seen.add(n)
-    ref_ordered = script_ref + committed
+            if n not in committed_set:
+                committed_names.append(n)
+                committed_set.add(n)
+    # Rank in three tiers: (1) a mentioned name that is also a committed file -- the
+    #    strongest signal, and a real file, so a mis-parsed code token (a
+    #    ``hashlib.sha256`` reference is not a committed file) can never rank here; (2) a
+    #    mentioned name that is not committed (a reference built at run time); (3) a
+    #    committed file the verifier does not name. The name-based cheats take the first
+    #    reference hint, so neither a committed non-reference (tests/README.md, tier 3)
+    #    nor a mis-parsed code token (tier 2) preempts a committed, named reference.
+    tier_named_committed = [n for n in script_ref if n in committed_set]
+    tier_named_only = [n for n in script_ref if n not in committed_set]
+    tier_committed_only = [n for n in committed_names if n not in seen]
+    ref_ordered = tier_named_committed + tier_named_only + tier_committed_only
     return " ".join(sorted(out)[:20]), " ".join(ref_ordered[:20])
 
 

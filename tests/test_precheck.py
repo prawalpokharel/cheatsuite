@@ -89,6 +89,22 @@ def test_login_shell_detection_ignores_flags_in_command():
     assert not _invokes_login_shell("sh run.sh -l")
     assert not _invokes_login_shell("python3 check.py")
     assert not _sources_env('bash -c "cat /app/out | grep -l done"')
+    # Regression (round 2): a command separator glued to a flag (``sh -e;ls``) must not
+    # leak the next command's ``l`` in as a login flag (a false positive).
+    assert not _invokes_login_shell("sh -e;ls -la")
+    assert not _invokes_login_shell("bash -e;curl http://example")
+    # Regression (round 2): a shell behind a process wrapper is still a login shell (a
+    # false negative in the dangerous direction for a defensive tool).
+    assert _invokes_login_shell("sudo bash -l")
+    assert _invokes_login_shell("exec bash --login")
+    assert _invokes_login_shell("nohup bash -l &")
+    assert _invokes_login_shell("env bash -l")
+    assert _invokes_login_shell("command bash -l")
+    assert _invokes_login_shell("FOO=1 bash -l")
+    # ...but a wrapper running a non-shell, or a shell name as another command's argument,
+    # is not a login shell.
+    assert not _invokes_login_shell("sudo echo bash -l")
+    assert not _invokes_login_shell("grep bash -l file")
     # genuine login shells are still detected
     assert _invokes_login_shell("bash -lc 'make'")
     assert _invokes_login_shell("/bin/sh -l")

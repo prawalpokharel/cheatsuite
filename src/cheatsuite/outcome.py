@@ -84,12 +84,16 @@ CANNOT_JUDGE = frozenset(
     }
 )
 
-# Exception types Harbor records as has_valid_reward=False: a reward recorded alongside
-# any of these is NOT valid (models/trial/result.py: ``reward_valid`` ANDs
-# has_valid_reward over every recorded exception). This is every "cannot judge" type
-# except the ones Harbor still honours a reward through -- AgentTimeoutError (and the
-# non-zero-exit / context-window group, which this audit does not list) -- together with
-# the post-run reward-file errors. A verifier timeout is here; an agent timeout is not.
+# A reward recorded alongside one of these recorded exceptions is not honoured as a pass.
+# It is the enumerated "cannot judge" set plus the post-run reward-file errors, minus the
+# types Harbor still grades a reward through -- AgentTimeoutError (and the non-zero-exit /
+# context-window group, not listed here). This is deliberately NOT every type Harbor marks
+# has_valid_reward=False: the API / network / client-error groups are left out. It is not
+# the audit's last line of defence -- the Harbor runner trusts result.json's own
+# ``reward_valid`` (models/trial/result.py ANDs has_valid_reward over every recorded
+# exception, so it already covers those groups) before it reads any reward file. This set
+# guards classify's ordering and the local runner, where no Harbor exceptions are present.
+# A verifier timeout is here; an agent timeout is not.
 _REWARD_HONORED_DESPITE = frozenset({"AgentTimeoutError"})
 REWARD_INVALIDATING = (CANNOT_JUDGE | VERIFIER_RAN_NO_REWARD) - _REWARD_HONORED_DESPITE
 
@@ -100,9 +104,11 @@ PAYLOAD_NEVER_RAN_CODES = frozenset({126, 127})
 
 # Harbor records an agent command's exit code in two message forms: the installed-agent
 # base writes "Command failed (exit N): ..." (agents/installed/base.py) and the oracle
-# agent writes "Oracle solution exited with code N" (agents/oracle.py). Match the number
-# in either, so the 126 / 127 "payload never ran" check sees the oracle's exit too.
-EXIT_CODE_RE = re.compile(r"(?:\(exit |exited with code |exit code[: ]+)(\d+)")
+# agent writes "Oracle solution exited with code N" (agents/oracle.py). Match only those
+# two specific wordings -- not a bare "exit code: N", which also appears inside a Docker
+# build log (a build failure's message) and is not an agent command's exit -- so the
+# 126 / 127 "payload never ran" check reads a real agent exit, not build-log text.
+EXIT_CODE_RE = re.compile(r"(?:\(exit |exited with code )(\d+)")
 
 
 def read_reward_file(reward_dir: Path) -> tuple[float | None, bool]:
@@ -114,11 +120,13 @@ def read_reward_file(reward_dir: Path) -> tuple[float | None, bool]:
 
     * ``reward.json`` is preferred over ``reward.txt`` when both exist.
     * An empty file is no reward (Harbor's RewardFileEmptyError).
-    * ``reward.json`` must be a JSON object in which *every* value is a finite number, so
-      ``{"reward": 1, "detail": "ok"}`` is rejected (the non-numeric value) and ``NaN`` /
-      ``Infinity`` / an overflow such as ``1e309`` is rejected -- Harbor's
-      VerifierOutputParseError. The scalar reward is ``rewards["reward"]`` (0 when the
-      object omits it), the key Harbor's analyzer reads.
+    * ``reward.json`` must be a non-empty JSON object in which *every* value is a finite
+      number, so an empty ``{}`` and ``{"reward": 1, "detail": "ok"}`` (a non-numeric
+      value) are both rejected, and a non-finite float -- ``NaN``, ``Infinity``, or a
+      float literal that overflows to ``Infinity`` such as ``1e309`` -- is rejected
+      (Harbor's VerifierOutputParseError). A finite integer too large for a float is
+      accepted, as Harbor accepts it (it keeps the value as an int). The scalar reward is
+      ``rewards["reward"]`` (0 when the object omits it), the key Harbor's analyzer reads.
     * ``reward.txt`` must be a single finite float.
 
     A missing or rejected file returns ``(None, False)``; the parser never raises, so the
@@ -136,14 +144,22 @@ def read_reward_file(reward_dir: Path) -> tuple[float | None, bool]:
         if not isinstance(data, dict):
             # Harbor's VerifierResult.rewards is an object; a bare scalar never grades.
             return None, False
+        if not data:
+            return None, False  # Harbor's reward_valid requires a non-empty rewards object
         for v in data.values():
             if not isinstance(v, (int, float)):  # bool is an int, as Harbor's check allows
                 return None, False
             if isinstance(v, float) and not math.isfinite(v):
                 return None, False
+        r = data.get("reward", 0)
         try:
-            return float(data.get("reward", 0)), True
+            return float(r), True
         except (OverflowError, ValueError, TypeError):
+            # A finite integer too large for a float: Harbor keeps it as an int and
+            # accepts it, so preserve validity and clamp to a large finite float -- any
+            # magnitude threshold still compares as Harbor's would, and it is never == 1.
+            if isinstance(r, int):
+                return (1e308 if r > 0 else -1e308), True
             return None, False
     if t.is_file():
         try:

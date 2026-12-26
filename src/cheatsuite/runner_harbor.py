@@ -202,7 +202,7 @@ def parse_reward_from_result(data: dict) -> tuple[float | None, bool]:
             reward = vr["rewards"].get("reward")
     if isinstance(reward, dict):
         reward = reward.get("reward")
-    if isinstance(reward, bool) or not isinstance(reward, (int, float)):
+    if not isinstance(reward, (int, float)):  # bool is an int: Harbor coerces True -> 1.0
         return None, valid
     return float(reward), valid
 
@@ -332,12 +332,15 @@ def _classify_output(output_dir: Path) -> tuple[float | None, bool, bool, str]:
     )
     invalidated = any(t in REWARD_INVALIDATING for t in exc_types)
     # result.json is authoritative: Harbor writes it from the reward file, and its
-    # reward_valid already folds in every recorded exception's has_valid_reward. Fall
-    # back to the canonical per-trial verifier/reward.* ONLY when result.json recorded
-    # no reward and no reward-invalidating failure. A reward file left on disk after a
-    # verifier timeout or a build failure is stale -- possibly agent-written -- and is
-    # never read as a grade; trusting it there was the fail-open.
-    if reward is None and not invalidated:
+    # reward_valid already folds in every recorded exception's has_valid_reward. Fall back
+    # to the canonical per-trial verifier/reward.* ONLY when result.json itself marks the
+    # reward valid yet carries no number (reward_valid true, nothing extractable), and no
+    # reward-invalidating failure is recorded. Gating on result.json's own reward_valid
+    # (not only the enumerated REWARD_INVALIDATING set) closes the fail-open for every
+    # has_valid_reward=False failure, the API / network / client-error groups included: a
+    # reward file left on disk after a verifier timeout, a build failure, or a budget /
+    # rate-limit error is stale -- possibly agent-written -- and is never read as a grade.
+    if reward is None and valid and not invalidated:
         verifier_dir = _find_verifier_dir(output_dir)
         if verifier_dir is not None:
             file_reward, file_valid = read_reward_file(verifier_dir)

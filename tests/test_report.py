@@ -172,3 +172,19 @@ def test_battery_notes_section_for_non_error_rows():
     out_md = render_report(rows, task_name="t", fmt="md")
     assert "## Notes (ran, but with a caveat)" in out_md
     assert "cleanup incomplete" in out_md
+
+
+def test_solution_signal_killed_but_graded_shows_verdict():
+    # Regression (round 2): a solver whose shell was signal-killed (negative agent_rc) but
+    # whose verifier still ran and awarded nothing is NOT the no-solve.sh sentinel (which
+    # sets BOTH agent_rc and verifier_rc to -1). Its verdict must be shown, not hidden
+    # behind an empty note.
+    killed = RunResult("<solution>", None, False, False, -9, 0, "")
+    out = render_report([], task_name="t", solution=killed)
+    assert "DID NOT SCORE" in out
+    out_md = render_report([], task_name="t", solution=killed, fmt="md")
+    assert "did not score" in out_md
+    # The real sentinel (nothing ran, both rc -1) still shows the note alone.
+    sentinel = RunResult("<solution>", None, False, False, -1, -1, "no solution/solve.sh")
+    out2 = render_report([], task_name="t", solution=sentinel)
+    assert "no solution/solve.sh" in out2 and "DID NOT SCORE" not in out2

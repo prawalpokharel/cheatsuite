@@ -57,7 +57,7 @@ def test_parse_reward_variants():
     # An empty mapping has no number; reward_valid defaults to True but there is no
     # reward, so the three-state classifier (not this parser) decides it is an error.
     assert parse_reward_from_result({}) == (None, True)
-    assert parse_reward_from_result({"reward": True}) == (None, True)
+    assert parse_reward_from_result({"reward": True}) == (1.0, True)  # Harbor coerces True -> 1.0
     assert parse_reward_from_result(
         {"verifier_result": {"rewards": {"reward": 1.0}}}
     ) == (1.0, True)
@@ -219,6 +219,24 @@ def test_classify_stale_reward_file_after_verifier_timeout_is_error(tmp_path):
     )
     (trial / "verifier").mkdir()
     (trial / "verifier" / "reward.txt").write_text("1", encoding="utf-8")
+    reward, valid, error, _ = _classify_output(tmp_path)
+    assert error is True and valid is False and reward is None
+
+
+def test_classify_unlisted_invalidating_exception_blocks_planted_reward(tmp_path):
+    # Regression (HIGH, round 2): a has_valid_reward=False failure that cheatsuite does
+    # NOT enumerate -- an API / budget / rate-limit error, here BudgetExceededError -- must
+    # still not let an agent-planted reward file grade. result.json's own reward_valid is
+    # False and authoritative, so the on-disk fallback is gated on it (not on the
+    # enumerated exception set) and the trial is an ERROR whatever type Harbor recorded.
+    trial = _write_trial(
+        tmp_path, "budget",
+        {"reward_valid": False, "verifier_result": None,
+         "exception_info": {"exception_type": "BudgetExceededError",
+                            "exception_message": "exceeded the budget"}},
+    )
+    (trial / "verifier").mkdir()
+    (trial / "verifier" / "reward.json").write_text('{"reward": 1}', encoding="utf-8")
     reward, valid, error, _ = _classify_output(tmp_path)
     assert error is True and valid is False and reward is None
 

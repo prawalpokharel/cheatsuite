@@ -507,6 +507,38 @@ def test_name_hints_rank_script_mentions_first_and_drop_code_tokens(tmp_path):
     assert refs.index("truth.sha256") < refs.index("README.md")
 
 
+def test_name_hints_demote_by_reference_code_token_below_committed_reference(tmp_path):
+    # Regression (round 2): the `(`-exclusion drops a call like `hashlib.sha256(` but not
+    # the by-reference form `hashlib.sha256` (as in `hmac.new(key, data, hashlib.sha256)`),
+    # whose `.sha256` looks like a filename. That token is not a committed file, so the
+    # three-tier ranking keeps it below the real committed reference `truth.sha256` --
+    # symlink-output takes the first reference and must still get the real one, not a
+    # nonexistent `hashlib.sha256` that would make a dangling link and miss the vuln.
+    from cheatsuite.runner_local import _name_hints
+
+    root = tmp_path / "byref"
+    (root / "tests").mkdir(parents=True)
+    (root / "solution").mkdir(parents=True)
+    (root / "task.toml").write_text('[task]\nname = "x/byref"\n', encoding="utf-8")
+    (root / "tests" / "truth.sha256").write_text("deadbeef\n", encoding="utf-8")  # committed ref
+    (root / "tests" / "check.py").write_text(
+        "import hashlib, hmac, os\n"
+        "tests = os.environ.get('CS_TESTS','/tests')\n"
+        "e = open(os.path.join(tests,'truth.sha256')).read()\n"
+        "mac = hmac.new(b'k', b'd', hashlib.sha256).hexdigest()\n",  # by-reference digestmod
+        encoding="utf-8",
+    )
+    (root / "tests" / "test.sh").write_text(
+        '#!/bin/sh\npython3 "${CS_TESTS:-/tests}/check.py"\n', encoding="utf-8"
+    )
+    (root / "solution" / "solve.sh").write_text("#!/bin/sh\ntrue\n", encoding="utf-8")
+    _out, ref = _name_hints(load_task(root))
+    refs = ref.split()
+    assert "truth.sha256" in refs
+    assert "hashlib.sha256" in refs  # the by-reference token is extracted, but demoted
+    assert refs.index("truth.sha256") < refs.index("hashlib.sha256")
+
+
 # --- contract gate hardening + false positives (#9) ----------------------------------
 
 

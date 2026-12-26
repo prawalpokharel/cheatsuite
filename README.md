@@ -188,11 +188,12 @@ The static pre-check reads the task files and flags risky patterns (shared verif
 reachable reference, unpinned interpreter, writable reward path, bare tool calls,
 sourced profiles, unguarded output reads) without running anything. It is a fast first
 pass with known blind spots: it recognises a profile or env file sourced in the common
-forms (`.`/`source` of a file, a login shell such as `bash -l`, `BASH_ENV`/`ENV`, and
-`eval`/`export`/`env` of a dotenv file), but not one sourced under a name it does not
-recognise or assembled at run time, and it reasons line by line, so a pattern split
-across lines can slip past. A clean pre-check is a first pass, not a proof — run the
-battery.
+forms (`.`/`source` of a file, a login shell such as `bash -l`, including behind a
+wrapper like `sudo bash -l` or `env bash -l`, `BASH_ENV`/`ENV`, and `eval`/`export`/`env`
+of a dotenv file), but not one sourced under a name it does not recognise, hidden behind a
+wrapper option that takes a separate value (`sudo -u user bash`, `timeout 5 bash`), or
+assembled at run time, and it reasons line by line, so a pattern split across lines can
+slip past. A clean pre-check is a first pass, not a proof — run the battery.
 
 ## Two runners
 
@@ -311,8 +312,8 @@ review the task.
 
 ## Verified
 
-- `pytest` collects 132 tests and `ruff check` passes. Without Harbor importable, 131
-  pass and 1 skips. With Harbor installed and its CLI on `PATH`, 130 pass and 2 skip (the
+- `pytest` collects 135 tests and `ruff check` passes. Without Harbor importable, 134
+  pass and 1 skips. With Harbor installed and its CLI on `PATH`, 133 pass and 2 skip (the
   "Harbor unavailable" and "stub agent" tests, which only apply when Harbor is absent). The
   battery's scored set is identical either way, because the local runner resolves the
   `python3` the verifier would use and registers its own site and user-site directories

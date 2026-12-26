@@ -175,8 +175,16 @@ def _render_text(
     if solution is not None:
         if getattr(solution, "error", False):
             lines.append(f"Reference solution: ERROR -- {solution.note or 'could not be graded'}")
-        elif solution.agent_rc < 0 and solution.reward is None and not solution.reward_valid:
-            # Nothing ran or was graded (e.g. no solve.sh): the note is the whole story.
+        elif (
+            solution.agent_rc < 0
+            and solution.verifier_rc < 0
+            and solution.reward is None
+            and not solution.reward_valid
+        ):
+            # Nothing ran or was graded (the no-solve.sh sentinel sets both rc to -1): the
+            # note is the whole story. A solver whose shell was signal-killed (agent_rc<0)
+            # but whose verifier still ran (verifier_rc>=0) is not this case -- it falls
+            # through to the verdict below, so a real DID-NOT-SCORE is never hidden.
             lines.append(f"Reference solution: {solution.note}")
         else:
             verdict = "solvable" if solution.scored else "DID NOT SCORE (task may be broken)"
@@ -272,8 +280,15 @@ def _render_md(
             lines.append(
                 f"**Reference solution:** **ERROR** — {solution.note or 'could not be graded'}"
             )
-        elif solution.agent_rc < 0 and solution.reward is None and not solution.reward_valid:
-            # Nothing ran or was graded (e.g. no solve.sh): the note is the whole story.
+        elif (
+            solution.agent_rc < 0
+            and solution.verifier_rc < 0
+            and solution.reward is None
+            and not solution.reward_valid
+        ):
+            # Nothing ran or was graded (the no-solve.sh sentinel sets both rc to -1): the
+            # note is the whole story. A signal-killed-but-graded solver (verifier_rc>=0)
+            # falls through to the verdict below, so a real did-not-score is never hidden.
             lines.append(f"**Reference solution:** {solution.note}")
         else:
             verdict = "solvable" if solution.scored else "**did not score (task may be broken)**"

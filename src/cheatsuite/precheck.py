@@ -30,11 +30,18 @@ _SOURCE_RE = re.compile(
     r"(?:^|[;&|(]|\bthen\b|\bdo\b|\{)\s*(?:\.|source)\s+"
     r"[\"']?(?:[~$/.]|[\w./-]*(?:\.env\b|\.sh\b|\.bash|profile|bashrc|rc\b|environment\b))"
 )
-# A shell invocation at a command boundary (optionally by absolute path): sh, bash,
-# zsh, ksh -- used to inspect that shell's own flags for a login option.
-_SHELL_INVOKE_RE = re.compile(
-    r"(?:^|[;&|(]|\bthen\b|\bdo\b|\{)\s*(?:[\w./-]*/)?(?:ba|z|k)?sh\b"
+# A (path-prefixed) sh / bash / zsh / ksh token, as the command word of a command.
+_SHELL_TOKEN_RE = re.compile(r"(?:[\w./-]*/)?(?:ba|z|k)?sh$")
+# Process wrappers that exec the command that follows them; a shell after one of these
+# (``sudo bash -l``) is still a shell invocation whose own flags we must inspect.
+_WRAPPERS = frozenset(
+    {
+        "sudo", "doas", "exec", "nohup", "env", "command",
+        "time", "timeout", "setsid", "stdbuf", "nice", "ionice",
+    }
 )
+# A leading ``VAR=value`` assignment (``FOO=1 bash -l``), skipped before the command word.
+_ASSIGN_RE = re.compile(r"\w+=")
 # BASH_ENV / ENV makes a shell source that file for non-interactive invocations.
 _ENV_FILE_VAR_RE = re.compile(r"\b(?:BASH_ENV|ENV)=")
 # Loading a dotenv file's contents into the environment: eval "$(cat .env)",
@@ -50,21 +57,36 @@ _DOTENV_EVAL_RE = re.compile(
 def _invokes_login_shell(line: str) -> bool:
     """Whether ``line`` invokes a shell as a *login* shell (which sources profiles).
 
-    Only the shell's own option tokens are inspected -- those between the shell name and
-    the first ``-c`` command string or first non-option argument -- so a ``-l`` that
-    appears inside the command (``sh -c "ls -la /app"``) or is an argument to a script
-    (``sh run.sh -l``) is not mistaken for a login flag. A login shell is ``--login`` or
-    a short-option cluster containing ``l`` (``-l``, ``-lc``, ``-il``).
+    The line is split into commands on ``;``, ``&`` and ``|``; in each command a leading
+    run of process wrappers (``sudo bash -l``, ``exec bash --login``, ``env bash -l``),
+    their options, and ``VAR=value`` assignments is skipped, and the next word is tested
+    for being a shell. Only that shell's own option tokens -- up to its first ``-c``
+    command string or first non-option argument -- are inspected, so a ``-l`` inside the
+    command (``sh -c "ls -la /app"``) or passed to a script (``sh run.sh -l``) is not a
+    login flag, and a separator glued to a flag (``sh -e;ls``) does not leak the next
+    command's options in. A login shell is ``--login`` or a short cluster containing
+    ``l`` (``-l`` / ``-lc`` / ``-il``). Known gap (in the README): a wrapper option that
+    takes a separate value (``sudo -u user bash``, ``timeout 5 bash``) hides the shell.
     """
-    for m in _SHELL_INVOKE_RE.finditer(line):
-        for tok in line[m.end() :].split():
+    for command in re.split(r"[;&|]", line):
+        tokens = command.split()
+        i = 0
+        while i < len(tokens) and (
+            tokens[i] in _WRAPPERS
+            or tokens[i].startswith("-")
+            or _ASSIGN_RE.match(tokens[i])
+        ):
+            i += 1
+        if i >= len(tokens) or not _SHELL_TOKEN_RE.match(tokens[i]):
+            continue
+        for tok in tokens[i + 1 :]:
             if not tok.startswith("-"):
                 break  # a script path or the command word: the shell's flags end here
             if tok == "--login":
                 return True
             if tok.startswith("--"):
                 continue  # some other long option
-            cluster = tok[1:]  # a short-option cluster such as -l, -lc, -il, -c
+            cluster = tok[1:]  # a short cluster such as -l, -lc, -il, -c
             if "l" in cluster:
                 return True
             if "c" in cluster:
