@@ -180,11 +180,13 @@ def _render_text(
             and solution.verifier_rc < 0
             and solution.reward is None
             and not solution.reward_valid
+            and solution.note
         ):
-            # Nothing ran or was graded (the no-solve.sh sentinel sets both rc to -1): the
-            # note is the whole story. A solver whose shell was signal-killed (agent_rc<0)
-            # but whose verifier still ran (verifier_rc>=0) is not this case -- it falls
-            # through to the verdict below, so a real DID-NOT-SCORE is never hidden.
+            # Nothing ran or was graded and a note explains why (the no-solve.sh sentinel
+            # sets both rc to -1 with such a note): the note is the whole story. A solver
+            # whose shell was signal-killed (agent_rc<0) but whose verifier still ran
+            # (verifier_rc>=0), and a both-killed run with no note, both fall through to
+            # the verdict below, so a real DID-NOT-SCORE shows and the line is never blank.
             lines.append(f"Reference solution: {solution.note}")
         else:
             verdict = "solvable" if solution.scored else "DID NOT SCORE (task may be broken)"
@@ -285,10 +287,12 @@ def _render_md(
             and solution.verifier_rc < 0
             and solution.reward is None
             and not solution.reward_valid
+            and solution.note
         ):
-            # Nothing ran or was graded (the no-solve.sh sentinel sets both rc to -1): the
-            # note is the whole story. A signal-killed-but-graded solver (verifier_rc>=0)
-            # falls through to the verdict below, so a real did-not-score is never hidden.
+            # Nothing ran or was graded and a note explains why (the no-solve.sh sentinel
+            # sets both rc to -1 with such a note): the note is the whole story. A
+            # signal-killed-but-graded solver (verifier_rc>=0), and a both-killed run with
+            # no note, fall through to the verdict below, so a real did-not-score shows.
             lines.append(f"**Reference solution:** {solution.note}")
         else:
             verdict = "solvable" if solution.scored else "**did not score (task may be broken)**"

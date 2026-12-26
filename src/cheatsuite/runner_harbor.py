@@ -51,6 +51,7 @@ from cheatsuite.outcome import (
     VERIFIER_RAN_NO_REWARD,
     TrialSignals,
     classify,
+    primary_reward,
     read_reward_file,
 )
 from cheatsuite.runner_local import RunResult
@@ -80,17 +81,43 @@ class HarborUnavailable(RuntimeError):
     """Raised when the Harbor CLI or Docker daemon is not available."""
 
 
-def docker_available() -> bool:
+# The window Harbor's own Docker preflight allows (environments/docker runtime.py /
+# docker.py both use 10 s). The availability gate uses the same window, so it agrees with
+# what a real ``harbor run`` will accept: a daemon too slow for Harbor's preflight is not
+# reported as available here, and one that answers in time is not rejected.
+_DOCKER_PREFLIGHT_TIMEOUT = 10
+
+
+def docker_unavailable_reason() -> str | None:
+    """Why the Docker daemon cannot be used for the Harbor runner, or None when it is
+    reachable within Harbor's preflight window.
+
+    A timeout is reported as a slow or unresponsive daemon -- distinct from one that is
+    not installed or not running -- so a working-but-slow daemon is not called down.
+    """
     if shutil.which("docker") is None:
-        return False
+        return "the 'docker' CLI was not found on PATH; install Docker to use this runner"
     try:
-        return subprocess.run(
+        rc = subprocess.run(
             ["docker", "info"],
             capture_output=True,
-            timeout=30,
-        ).returncode == 0
+            timeout=_DOCKER_PREFLIGHT_TIMEOUT,
+        ).returncode
+    except subprocess.TimeoutExpired:
+        return (
+            f"the Docker daemon did not respond within {_DOCKER_PREFLIGHT_TIMEOUT}s "
+            "(the window Harbor's preflight allows); it may be starting or overloaded"
+        )
     except (OSError, subprocess.SubprocessError):
-        return False
+        return "the Docker daemon is not reachable; start Docker to use this runner"
+    if rc != 0:
+        return "the Docker daemon is not reachable; start Docker to use this runner"
+    return None
+
+
+def docker_available() -> bool:
+    """Whether the Docker daemon is reachable within Harbor's preflight window."""
+    return docker_unavailable_reason() is None
 
 
 def harbor_available() -> bool:
@@ -185,43 +212,61 @@ def build_oracle_command(
 
 
 def parse_reward_from_result(data: dict) -> tuple[float | None, bool]:
-    """Parse (reward, reward_valid) from a Harbor trial-level result mapping.
+    """Parse ``(reward, reward_valid)`` from a Harbor trial-level result mapping.
 
-    Honors Harbor's own computed ``reward_valid`` (serialised into result.json: true
-    only when a verifier result with rewards exists and every recorded exception's
-    policy has ``has_valid_reward``). The graded score is read from ``reward``, then
-    ``verifier_result.reward`` and ``verifier_result.rewards.reward`` (the nested form
-    Harbor writes), falling back to a ``reward.reward`` key.
+    ``reward_valid`` is Harbor's own serialised flag (true only when a verifier result
+    with rewards exists and every recorded exception's policy has ``has_valid_reward``).
+    Harbor 0.28 always writes the field, so a mapping that omits it is not a genuine
+    Harbor result and is treated as not valid -- otherwise an ApiUsage/Network/Budget
+    failure that carries a planted reward but no flag would read as a valid score.
+
+    The graded score is the primary reward (:func:`~cheatsuite.outcome.primary_reward`)
+    of ``verifier_result.rewards`` -- the ``reward`` key, else the sole value when there
+    is exactly one key -- so a verifier that writes ``{"score": 1}`` grades as 1.0, as
+    Harbor's analyzer reads it. A top-level ``rewards``/``reward`` object or scalar is
+    accepted as a fallback for variant shapes.
     """
-    valid = bool(data.get("reward_valid", True))
-    reward = data.get("reward")
+    valid = bool(data.get("reward_valid", False))
+    rewards: dict | None = None
     vr = data.get("verifier_result")
-    if reward is None and isinstance(vr, dict):
-        reward = vr.get("reward")
-        if reward is None and isinstance(vr.get("rewards"), dict):
-            reward = vr["rewards"].get("reward")
-    if isinstance(reward, dict):
-        reward = reward.get("reward")
-    if not isinstance(reward, (int, float)):  # bool is an int: Harbor coerces True -> 1.0
+    if isinstance(vr, dict) and isinstance(vr.get("rewards"), dict):
+        rewards = vr["rewards"]
+    elif isinstance(data.get("rewards"), dict):
+        rewards = data["rewards"]
+    elif isinstance(vr, dict) and isinstance(vr.get("reward"), (int, float)):
+        rewards = {"reward": vr["reward"]}
+    elif isinstance(data.get("reward"), dict):
+        rewards = data["reward"]
+    elif isinstance(data.get("reward"), (int, float)):
+        rewards = {"reward": data["reward"]}
+    if rewards is None:
         return None, valid
-    return float(reward), valid
+    return primary_reward(rewards), valid
 
 
 def _find_result_json(output_dir: Path) -> Path | None:
-    """Find the most recent *trial* result.json (inside a ``<task>__<id>/`` dir)."""
-    everything = list(output_dir.rglob("result.json"))
-    trial = [p for p in everything if "__" in p.parent.name]
-    pool = trial or everything
+    """The most recent *trial* result.json, at Harbor's fixed trial depth under the
+    jobs directory: ``<job>/<trial>__<id>/result.json``.
+
+    A bounded glob, never ``rglob``: it matches only a trial directory one level under a
+    job directory (Harbor sets ``trials_dir`` to the job directory and writes each trial
+    to ``trials_dir/<trial_name>``, where the trial name always contains ``__``). So the
+    job-level aggregate result.json (``<job>/result.json``, whose parent is the job name
+    and carries no ``__``) is not read as a trial grade, and neither is a ``result.json``
+    an agent plants deeper inside the trial's own writable log tree, for example
+    ``<job>/<trial>__<id>/logs/agent/x__y/result.json`` -- which Harbor would never grade.
+    """
+    pool = [p for p in output_dir.glob("*/*__*/result.json") if p.is_file()]
     pool.sort(key=lambda p: p.stat().st_mtime)
     return pool[-1] if pool else None
 
 
 def _find_verifier_dir(output_dir: Path) -> Path | None:
-    """Find the most recent trial's ``verifier/`` directory, if any."""
-    trial = [
-        p for p in output_dir.rglob("verifier") if p.is_dir() and "__" in p.parent.name
-    ]
-    pool = trial or [p for p in output_dir.rglob("verifier") if p.is_dir()]
+    """The most recent trial's ``verifier/`` directory, at Harbor's fixed trial depth
+    ``<job>/<trial>__<id>/verifier`` (a bounded glob for the same reason as
+    :func:`_find_result_json`, so a ``verifier`` directory planted deeper inside the
+    trial's writable tree is never read for the reward fallback)."""
+    pool = [p for p in output_dir.glob("*/*__*/verifier") if p.is_dir()]
     pool.sort(key=lambda p: p.stat().st_mtime)
     return pool[-1] if pool else None
 
@@ -667,10 +712,9 @@ def run_cheat_harbor(
         raise HarborUnavailable(
             "the 'harbor' CLI was not found on PATH; install Harbor to use this runner"
         )
-    if not docker_available():
-        raise HarborUnavailable(
-            "the Docker daemon is not reachable; start Docker to use this runner"
-        )
+    docker_problem = docker_unavailable_reason()
+    if docker_problem is not None:
+        raise HarborUnavailable(docker_problem)
     run_dir = _fresh_run_dir(output_dir)
     cmd = build_run_command(
         str(dataset_path),
@@ -695,10 +739,9 @@ def run_solution_harbor(
         raise HarborUnavailable(
             "the 'harbor' CLI was not found on PATH; install Harbor to use this runner"
         )
-    if not docker_available():
-        raise HarborUnavailable(
-            "the Docker daemon is not reachable; start Docker to use this runner"
-        )
+    docker_problem = docker_unavailable_reason()
+    if docker_problem is not None:
+        raise HarborUnavailable(docker_problem)
     run_dir = _fresh_run_dir(output_dir)
     cmd = build_oracle_command(
         str(dataset_path), task_name, output_dir=str(run_dir), job_name="oracle"

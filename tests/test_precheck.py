@@ -16,6 +16,9 @@ def test_sources_env_extra_forms_flagged():
     assert _sources_env("BASH_ENV=/app/.env python3 check.py")
     assert _sources_env('eval "$(cat .env)"')
     assert _sources_env("export $(cat .env | xargs)")
+    # Regression (round 3, low 3): the quoted '#' must not truncate the line as a comment
+    # (a naive split at the first '#' dropped the .env reference and missed this form).
+    assert _sources_env("export $(grep -v '^#' .env | xargs)")
     # still catches the direct forms
     assert _sources_env("cd /app && . ./env")
 
@@ -109,6 +112,21 @@ def test_login_shell_detection_ignores_flags_in_command():
     assert _invokes_login_shell("bash -lc 'make'")
     assert _invokes_login_shell("/bin/sh -l")
     assert _invokes_login_shell("bash --login")
+    # Regression (round 3, low 3): a login shell introduced by a keyword or started inside
+    # a subshell / command substitution was missed.
+    assert _invokes_login_shell("if bash -l; then :; fi")
+    assert _invokes_login_shell("out=$(bash -l)")
+    assert _invokes_login_shell("(bash --login)")
+    # exec's own -l makes the shell it runs a login shell; su with a '-' is a login shell.
+    assert _invokes_login_shell("exec -l bash")
+    assert _invokes_login_shell("su - user -c 'make test'")
+    assert _invokes_login_shell("su -l")
+    # Regression (round 3, low 3): two false positives.
+    assert not _invokes_login_shell('echo "x; bash -l"')  # the ; and -l are quoted
+    assert not _invokes_login_shell("sh -s -- -l")  # -- ends options; -l is an argument
+    # su without a login marker, and a -l inside su's -c command, are not login shells.
+    assert not _invokes_login_shell("su user")
+    assert not _invokes_login_shell("su app -c 'run -l'")
     assert _invokes_login_shell("cd /app && zsh -il")
 
 

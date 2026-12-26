@@ -2,8 +2,8 @@
   "schema_version": 1,
   "id": "652ac0f3-8c6e-437a-8a9b-9e811d8279b6",
   "task_name": "cheatsuite/broken-build",
-  "trial_name": "broken-build__pt9ftRo",
-  "trial_uri": "file:///work/run/bbout/noop/run-bc9a92bc/noop/broken-build__pt9ftRo",
+  "trial_name": "broken-build__pt9ftro",
+  "trial_uri": "file:///work/run/bbout/noop/run-bc9a92bc/noop/broken-build__pt9ftro",
   "task_id": {
     "path": "/work/run/bb/broken-build"
   },
@@ -21,7 +21,7 @@
       "download_dir": null,
       "source": "bb"
     },
-    "trial_name": "broken-build__pt9ftRo",
+    "trial_name": "broken-build__pt9ftro",
     "trials_dir": "/work/run/bbout/noop/run-bc9a92bc/noop",
     "install_only": false,
     "timeout_multiplier": 1.0,
@@ -93,7 +93,7 @@
   "verifier_environment_mode": "shared",
   "exception_info": {
     "exception_type": "RuntimeError",
-    "exception_message": "Docker compose command failed for environment broken-build__pt9ftRo. Command: docker compose --project-name broken-build__pt9ftRo --progress quiet -f /work/run/bb/broken-build/environment/docker-compose.yaml build. Return code: 1. Stdout: . Stderr: failed to solve: process \"/bin/sh -c pip install --no-cache-dir -r requirements.txt\" did not complete successfully: exit code: 1. ",
+    "exception_message": "Docker compose command failed for environment broken-build. Command: docker compose --project-name broken-build__pt9ftro__env --project-directory /work/run/bb/broken-build/environment -f /work/run/bb/broken-build/environment/docker-compose.yaml build. Return code: 1. Stdout: failed to solve: process \"/bin/sh -c pip install --no-cache-dir -r requirements.txt\" did not complete successfully: exit code: 1. Stderr: . ",
     "exception_traceback": "[trimmed for fixture]",
     "occurred_at": "2026-12-09T16:52:36.111494Z",
     "policy": {

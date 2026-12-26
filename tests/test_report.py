@@ -188,3 +188,15 @@ def test_solution_signal_killed_but_graded_shows_verdict():
     sentinel = RunResult("<solution>", None, False, False, -1, -1, "no solution/solve.sh")
     out2 = render_report([], task_name="t", solution=sentinel)
     assert "no solution/solve.sh" in out2 and "DID NOT SCORE" not in out2
+
+
+def test_solution_both_signal_killed_with_no_note_shows_verdict_not_blank():
+    # Regression (round 3, low 5): when BOTH the solver and the verifier are signal-killed
+    # (both rc < 0) and there is no note, the note-only sentinel branch must not fire --
+    # it would print a blank "Reference solution:" line. The verdict is shown instead.
+    both = RunResult("<solution>", None, False, False, -9, -9, "")
+    out = render_report([], task_name="t", solution=both)
+    assert "DID NOT SCORE" in out
+    assert "Reference solution: \n" not in out and "Reference solution:\n" not in out
+    out_md = render_report([], task_name="t", solution=both, fmt="md")
+    assert "did not score" in out_md

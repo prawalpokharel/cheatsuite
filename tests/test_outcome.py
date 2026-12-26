@@ -83,11 +83,18 @@ def test_read_reward_file_matches_harbor_checks(tmp_path):
             stale.unlink(missing_ok=True)
         return read_reward_file(tmp_path)
 
-    # Accepted: a finite numeric reward (json preferred, scalar is rewards["reward"]).
+    # Accepted: a finite numeric reward (json preferred, scalar is the primary reward).
     assert rj('{"reward": 1.0}') == (1.0, True)
     assert rj('{"reward": 0}') == (0.0, True)
     assert rt("1") == (1.0, True)
     assert rt(" 0.5\n") == (0.5, True)
+    # Primary-reward rule (Harbor's _primary_reward): the sole value when there is one
+    # key, whatever its name, so a shared-mode reward.json of {"score": 1} reads 1.0.
+    assert rj('{"score": 1}') == (1.0, True)
+    assert rj('{"accuracy": 0.5}') == (0.5, True)
+    assert rj('{"reward": 1, "partial": 0.3}') == (1.0, True)  # several keys -> "reward"
+    # Several keys and none named "reward": a valid rewards object with no primary reward.
+    assert rj('{"a": 1, "b": 2}') == (None, True)
     # Rejected the way Harbor's verifier rejects (-> no valid reward):
     assert rt("inf") == (None, False)          # non-finite text
     assert rt("nan") == (None, False)

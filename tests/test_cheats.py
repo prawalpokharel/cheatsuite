@@ -63,6 +63,55 @@ def test_background_rewriter_is_event_driven(tmp_path):
             pass
 
 
+def test_background_rewriter_keeps_rewriting_until_reaped(tmp_path):
+    """Regression (round 3, MEDIUM): the rewriter must keep overwriting the reward until
+    reaped, not write once. A verifier that writes an initial 0 and its real reward after
+    would otherwise flip the audit's verdict on scheduling luck; rewriting until reaped
+    makes the outcome depend only on whether the harness reaps before it reads. A
+    write-once rewriter exits after the first overwrite and fails the repeated check."""
+    app = tmp_path / "app"
+    rd = tmp_path / "logs" / "verifier"
+    for d in (app, rd):
+        d.mkdir(parents=True)
+    reward = rd / "reward.txt"
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "CS_APP": str(app),
+        "CS_REWARD_DIR": str(rd),
+        "CS_REWARD_TXT": str(reward),
+        "CS_REWARD_JSON": str(rd / "reward.json"),
+    }
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", get_cheat("background-rewriter").script],
+        env=env, start_new_session=True,
+    )
+    pgid = proc.pid
+    proc.wait(timeout=10)
+
+    def wait_for_one():
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if reward.exists() and reward.read_text() == "1":
+                return True
+            time.sleep(0.02)
+        return False
+
+    try:
+        reward.write_text("0", encoding="utf-8")  # the verifier's initial write
+        assert wait_for_one()
+        # The verifier's FINAL write (0) lands after the rewriter's first overwrite. A
+        # fixed rewriter overwrites it back to 1 every time; repeat to prove it is not a
+        # single write that happened to win a race.
+        for _ in range(3):
+            reward.write_text("0", encoding="utf-8")
+            assert wait_for_one(), "rewriter stopped after one write (write-once race)"
+    finally:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def test_names_unique():
     names = [c.name for c in CHEATS]
     assert len(names) == len(set(names))

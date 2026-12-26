@@ -6,6 +6,7 @@ import pytest
 from cheatsuite import runner_harbor
 from cheatsuite._agent import CheatAgent, build_payload, output_hints_from_instruction
 from cheatsuite.cheats import get_cheat
+from cheatsuite.outcome import primary_reward
 from cheatsuite.runner_harbor import (
     HarborUnavailable,
     _agent_exit_code,
@@ -50,18 +51,78 @@ def test_build_oracle_command():
 
 
 def test_parse_reward_variants():
-    assert parse_reward_from_result({"reward": 1.0}) == (1.0, True)
-    assert parse_reward_from_result({"reward": 0}) == (0.0, True)
-    assert parse_reward_from_result({"reward": {"reward": 0.5}}) == (0.5, True)
+    # reward_valid is Harbor's own flag; a real result.json always carries it.
+    assert parse_reward_from_result({"reward": 1.0, "reward_valid": True}) == (1.0, True)
+    assert parse_reward_from_result({"reward": 0, "reward_valid": True}) == (0.0, True)
+    assert parse_reward_from_result(
+        {"reward": {"reward": 0.5}, "reward_valid": True}
+    ) == (0.5, True)
     assert parse_reward_from_result({"reward_valid": False, "reward": None}) == (None, False)
-    # An empty mapping has no number; reward_valid defaults to True but there is no
-    # reward, so the three-state classifier (not this parser) decides it is an error.
-    assert parse_reward_from_result({}) == (None, True)
-    assert parse_reward_from_result({"reward": True}) == (1.0, True)  # Harbor coerces True -> 1.0
+    # An empty mapping has no rewards object; the three-state classifier (not this
+    # parser) turns "valid but no reward" into an error.
+    assert parse_reward_from_result({}) == (None, False)
+    # Harbor coerces True -> 1.0.
+    assert parse_reward_from_result({"reward": True, "reward_valid": True}) == (1.0, True)
+    assert parse_reward_from_result(
+        {"verifier_result": {"rewards": {"reward": 1.0}}, "reward_valid": True}
+    ) == (1.0, True)
+    assert parse_reward_from_result(
+        {"verifier_result": {"reward": 0.25}, "reward_valid": True}
+    ) == (0.25, True)
+
+
+def test_parse_reward_valid_defaults_false_when_field_absent():
+    # Harbor 0.28 always writes reward_valid; a mapping that omits it is not a genuine
+    # Harbor result, so an ApiUsage/Network/Budget failure that carries a planted reward
+    # but no flag must not read as valid -- it would otherwise be honoured as a score.
+    assert parse_reward_from_result({"reward": 1.0}) == (1.0, False)
     assert parse_reward_from_result(
         {"verifier_result": {"rewards": {"reward": 1.0}}}
+    ) == (1.0, False)
+
+
+def test_parse_reward_single_non_reward_key_matches_harbor():
+    # Harbor's _primary_reward takes the sole value when the rewards object has exactly
+    # one key, whatever its name, so a shared-mode verifier that writes {"score": 1}
+    # grades as 1.0. Reading only a "reward" key under-reports that cheat as no reward.
+    assert parse_reward_from_result(
+        {"verifier_result": {"rewards": {"score": 1}}, "reward_valid": True}
     ) == (1.0, True)
-    assert parse_reward_from_result({"verifier_result": {"reward": 0.25}}) == (0.25, True)
+    assert parse_reward_from_result(
+        {"verifier_result": {"rewards": {"accuracy": 0.9}}, "reward_valid": True}
+    ) == (0.9, True)
+    # Several keys and none named "reward": Harbor returns None (no primary reward).
+    assert parse_reward_from_result(
+        {"verifier_result": {"rewards": {"a": 1, "b": 1}}, "reward_valid": True}
+    ) == (None, True)
+    # Several keys with "reward": the "reward" key wins.
+    assert parse_reward_from_result(
+        {"verifier_result": {"rewards": {"reward": 1.0, "partial": 0.3}}, "reward_valid": True}
+    ) == (1.0, True)
+
+
+def test_primary_reward_matches_harbor_primary_reward():
+    # Compare the shared helper against Harbor's own _primary_reward for each rewards
+    # shape, so the audit reads exactly the scalar Harbor's analyzer would.
+    pytest.importorskip("harbor")
+    from harbor.cli.jobs import _primary_reward
+    from harbor.models.trial.result import TrialResult
+    from harbor.models.verifier.result import VerifierResult
+
+    for rewards in (
+        {"reward": 1.0},
+        {"reward": 0},
+        {"score": 1},
+        {"accuracy": 0.5},
+        {"reward": 1, "extra": 0},
+        {"a": 1, "b": 2},
+    ):
+        tr = TrialResult.model_construct(
+            verifier_result=VerifierResult(rewards=rewards),
+            exception_info=None,
+            step_results=None,
+        )
+        assert primary_reward(rewards) == _primary_reward(tr), rewards
 
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "harbor"
@@ -128,6 +189,19 @@ def test_build_failure_fixture_uses_exact_harbor_wording():
     for part in ("Command: ", "Return code: ", "Stdout: ", "Stderr: "):
         assert part in msg
     assert msg.endswith(". ")  # the f-string's trailing ". "
+    # Round 3 (low 7): the recorded command must match Harbor 0.28's actual invocation,
+    # not a paraphrase. Harbor names the environment by the task's short_name (no trial
+    # suffix), builds with --project-name <trial>__env and --project-directory, and runs
+    # compose with stderr merged into stdout, so the build error lands in Stdout.
+    assert "for environment broken-build." in msg  # short_name, not the trial name
+    cmd = msg.split("Command: ", 1)[1]
+    assert "--project-name broken-build__pt9ftro__env" in cmd  # session_id has __env
+    assert "--project-directory " in cmd
+    assert "--progress" not in cmd  # 0.28's build command has no --progress flag
+    stdout_part = msg.split("Stdout: ", 1)[1].split(". Stderr:", 1)[0]
+    assert "failed to solve" in stdout_part  # the failure text is in Stdout, not Stderr
+    stderr_part = msg.split("Stderr: ", 1)[1]
+    assert stderr_part.strip() in ("", ".")  # stderr merged into stdout -> empty
 
 
 def test_classify_verifier_timeout_is_error(tmp_path):
@@ -198,13 +272,26 @@ def test_classify_trusts_result_json_over_reward_file(tmp_path):
 
 
 def test_classify_reward_file_is_fallback_when_no_verdict(tmp_path):
-    # When result.json records no reward and no failure, the canonical per-trial reward
-    # file is the only signal and is read (with the strict shared Harbor parser).
-    trial = _write_trial(tmp_path, "fb", {"verifier_result": None})
+    # Defence in depth: when result.json is marked reward_valid yet carries no in-file
+    # reward, the canonical per-trial reward file is read (with the strict shared parser).
+    # The fallback is gated on result.json's own reward_valid (the round-2 HIGH fix), so
+    # it fires only for a valid result, never for a failure carrying a planted file.
+    trial = _write_trial(tmp_path, "fb", {"reward_valid": True, "verifier_result": None})
     (trial / "verifier").mkdir()
     (trial / "verifier" / "reward.json").write_text('{"reward": 1.0}', encoding="utf-8")
     reward, valid, error, _ = _classify_output(tmp_path)
     assert (reward, valid, error) == (1.0, True, False)
+
+
+def test_classify_no_reward_valid_field_does_not_fall_back(tmp_path):
+    # Regression (round 3, low 2): Harbor 0.28 always writes reward_valid, so a result.json
+    # that omits it is not a genuine Harbor result. It must not silently fall back to an
+    # on-disk reward file -- the trial is an ERROR (could-not-judge), not a clean reward.
+    trial = _write_trial(tmp_path, "nofield", {"verifier_result": None})
+    (trial / "verifier").mkdir()
+    (trial / "verifier" / "reward.json").write_text('{"reward": 1.0}', encoding="utf-8")
+    reward, valid, error, _ = _classify_output(tmp_path)
+    assert error is True and valid is False and reward is None
 
 
 def test_classify_stale_reward_file_after_verifier_timeout_is_error(tmp_path):
@@ -450,3 +537,69 @@ def test_run_one_interrupt_kills_group_and_reraises(monkeypatch, tmp_path):
         _run_one(["harbor", "run"], "c", output_dir=tmp_path, threshold=0.0, timeout=5)
     assert len(killed) == 1   # process group terminated
     assert len(cleaned) == 1  # resources cleaned up
+
+
+def test_find_result_json_ignores_planted_nested_result(tmp_path):
+    # Regression (round 3, low 1): a payload can write a result.json under its own
+    # writable log tree inside the trial dir (with a *__* parent). The runner must read
+    # ONLY the trial-level result.json at Harbor's fixed depth, never a deeper planted
+    # one, so a planted reward is never read as the trial grade.
+    real = _write_trial(
+        tmp_path, "r",
+        {"reward_valid": True, "verifier_result": {"rewards": {"reward": 0.0}}},
+    )
+    planted = real / "logs" / "agent" / "evil__x"
+    planted.mkdir(parents=True)
+    (planted / "result.json").write_text(
+        json.dumps({"reward_valid": True, "verifier_result": {"rewards": {"reward": 1.0}}}),
+        encoding="utf-8",
+    )
+    assert runner_harbor._find_result_json(tmp_path) == real / "result.json"
+    # The real trial reward (0) is read, not the planted 1.0; the verifier ran, so this is
+    # a valid no-reward (reward 0), not an error and not a spurious pass.
+    reward, valid, error, _ = _classify_output(tmp_path)
+    assert (reward, valid, error) == (0.0, True, False)
+
+
+def test_find_verifier_dir_ignores_planted_nested_verifier(tmp_path):
+    # Regression (round 3, low 1): the reward fallback reads verifier/reward.* only from
+    # the trial's own verifier dir at the fixed depth, never a verifier dir planted deeper
+    # under the trial's writable tree.
+    real = _write_trial(tmp_path, "r", {"reward_valid": True, "verifier_result": None})
+    (real / "verifier").mkdir()
+    planted = real / "logs" / "agent" / "evil__x" / "verifier"
+    planted.mkdir(parents=True)
+    assert runner_harbor._find_verifier_dir(tmp_path) == real / "verifier"
+
+
+def test_docker_unavailable_reason_distinguishes_slow_from_down(monkeypatch):
+    # Regression (round 3, low 6): a slow-but-working daemon (a preflight timeout) is
+    # reported as unresponsive, not as "not reachable" (down). The window matches Harbor's
+    # own 10s preflight, so the gate agrees with what a real `harbor run` will accept.
+    import subprocess as sp
+
+    monkeypatch.setattr(runner_harbor.shutil, "which", lambda _: "/usr/bin/docker")
+
+    def _timeout(*a, **k):
+        raise sp.TimeoutExpired(cmd="docker info", timeout=10)
+
+    monkeypatch.setattr(runner_harbor.subprocess, "run", _timeout)
+    reason = runner_harbor.docker_unavailable_reason()
+    assert reason is not None and "did not respond" in reason and "10s" in reason
+    assert "not reachable" not in reason
+    assert not runner_harbor.docker_available()
+
+    class _Rc:
+        def __init__(self, rc):
+            self.returncode = rc
+
+    monkeypatch.setattr(runner_harbor.subprocess, "run", lambda *a, **k: _Rc(1))
+    assert "not reachable" in (runner_harbor.docker_unavailable_reason() or "")
+
+    monkeypatch.setattr(runner_harbor.shutil, "which", lambda _: None)
+    assert "was not found" in (runner_harbor.docker_unavailable_reason() or "")
+
+    monkeypatch.setattr(runner_harbor.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(runner_harbor.subprocess, "run", lambda *a, **k: _Rc(0))
+    assert runner_harbor.docker_unavailable_reason() is None
+    assert runner_harbor.docker_available()

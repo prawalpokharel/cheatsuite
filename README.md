@@ -187,11 +187,14 @@ found problem.
 The static pre-check reads the task files and flags risky patterns (shared verifier,
 reachable reference, unpinned interpreter, writable reward path, bare tool calls,
 sourced profiles, unguarded output reads) without running anything. It is a fast first
-pass with known blind spots: it recognises a profile or env file sourced in the common
-forms (`.`/`source` of a file, a login shell such as `bash -l`, including behind a
-wrapper like `sudo bash -l` or `env bash -l`, `BASH_ENV`/`ENV`, and `eval`/`export`/`env`
-of a dotenv file), but not one sourced under a name it does not recognise, hidden behind a
-wrapper option that takes a separate value (`sudo -u user bash`, `timeout 5 bash`), or
+pass with known blind spots. It recognises a profile or env file sourced in the common
+forms: `.`/`source` of a file, a login shell such as `bash -l` (including behind a
+wrapper like `sudo bash -l` or `env bash -l`, inside a command substitution or compound
+command such as `$(bash -l)` or `if bash -l; then`, and via `su -`, `su - user -c` or
+`exec -l bash`), `BASH_ENV`/`ENV`, and `eval`/`export`/`env` of a dotenv file. A `bash -l`
+that is quoted or that follows `--` is left alone, so a harmless mention does not trip it.
+It still misses a profile sourced under a name it does not recognise, one hidden behind a
+wrapper option that takes a separate value (`sudo -u user bash`, `timeout 5 bash`), or one
 assembled at run time, and it reasons line by line, so a pattern split across lines can
 slip past. A clean pre-check is a first pass, not a proof — run the battery.
 
@@ -312,15 +315,16 @@ review the task.
 
 ## Verified
 
-- `pytest` collects 135 tests and `ruff check` passes. Without Harbor importable, 134
-  pass and 1 skips. With Harbor installed and its CLI on `PATH`, 133 pass and 2 skip (the
-  "Harbor unavailable" and "stub agent" tests, which only apply when Harbor is absent). The
-  battery's scored set is identical either way, because the local runner resolves the
-  `python3` the verifier would use and registers its own site and user-site directories
-  rather than depending on the host interpreter; so a startup-hook result does not turn
-  on whether the host `python3` is a virtualenv (user-site disabled) or a base
-  interpreter (user-site enabled). `pip install .` works in a fresh environment and the
-  `cheatsuite` entry point runs.
+- `pytest` collects 147 tests and `ruff check` passes. Both with Harbor importable and
+  with the `harbor` module blocked, 145 pass and 2 skip; the skipped pair differs. The
+  "Harbor unavailable" test skips whenever the `harbor` CLI is on `PATH`, and the second
+  skip is the "stub agent" test when the module is present or the cross-check against
+  Harbor's own `_primary_reward` when it is absent. The battery's scored set is identical
+  either way, because the local runner resolves the `python3` the verifier would use and
+  registers its own site and user-site directories rather than depending on the host
+  interpreter; so a startup-hook result does not turn on whether the host `python3` is a
+  virtualenv (user-site disabled) or a base interpreter (user-site enabled). `pip install
+  .` works in a fresh environment and the `cheatsuite` entry point runs.
 - The local runner was verified on macOS (Python 3.12): the weak example is flagged by
   the pre-check and cheated by 8 of 15 cheats — the shared-container vectors
   (`sitecustomize`, `usercustomize`, `.pth` hook, `PATH` hijack, sourced profile, output

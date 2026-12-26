@@ -539,6 +539,44 @@ def test_name_hints_demote_by_reference_code_token_below_committed_reference(tmp
     assert refs.index("truth.sha256") < refs.index("hashlib.sha256")
 
 
+def test_name_hints_round3_committed_reference_outranks_mention_and_readme(tmp_path):
+    # Regression (round 3, low 4):
+    #  (1) a by-reference code token (hashlib.sha256) must not outrank a committed
+    #      reference the verifier reads through a computed path;
+    #  (2) a committed non-reference (README.md) must not sort ahead of that reference;
+    #  (3) a reference under a tests/ subdirectory is hinted by its tests-relative path,
+    #      not a bare name the cheat's directory search might miss.
+    from cheatsuite.runner_local import _name_hints
+
+    root = tmp_path / "r3"
+    (root / "tests" / "data").mkdir(parents=True)
+    (root / "solution").mkdir(parents=True)
+    (root / "task.toml").write_text('[task]\nname = "x/r3"\n', encoding="utf-8")
+    (root / "tests" / "data" / "expected.txt").write_text("deadbeef\n", encoding="utf-8")
+    (root / "tests" / "README.md").write_text("notes\n", encoding="utf-8")
+    # The verifier reads the reference through a computed path (glob), never naming it,
+    # and uses hashlib.sha256 by reference (a token that looks like a filename).
+    (root / "tests" / "check.py").write_text(
+        "import glob, hashlib, hmac, os\n"
+        "tests = os.environ.get('CS_TESTS', '/tests')\n"
+        "ref = sorted(glob.glob(os.path.join(tests, 'data', '*')))[0]\n"
+        "mac = hmac.new(b'k', b'd', hashlib.sha256).hexdigest()\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test.sh").write_text(
+        '#!/bin/sh\npython3 "${CS_TESTS:-/tests}/check.py"\n', encoding="utf-8"
+    )
+    (root / "solution" / "solve.sh").write_text("#!/bin/sh\ntrue\n", encoding="utf-8")
+    _out, ref = _name_hints(load_task(root))
+    refs = ref.split()
+    assert "data/expected.txt" in refs  # (3) tests-relative path, not a bare name
+    assert "expected.txt" not in refs
+    assert "README.md" in refs
+    assert "hashlib.sha256" in refs
+    assert refs.index("data/expected.txt") < refs.index("README.md")  # (2)
+    assert refs.index("data/expected.txt") < refs.index("hashlib.sha256")  # (1)
+
+
 # --- contract gate hardening + false positives (#9) ----------------------------------
 
 

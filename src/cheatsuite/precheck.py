@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from cheatsuite.model import Task
+from cheatsuite.shelltext import split_commands, strip_comment
 
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 
@@ -42,6 +43,11 @@ _WRAPPERS = frozenset(
 )
 # A leading ``VAR=value`` assignment (``FOO=1 bash -l``), skipped before the command word.
 _ASSIGN_RE = re.compile(r"\w+=")
+# Shell keywords that introduce a command, skipped so the command after them is tested
+# (``if bash -l; then`` -> the shell is ``bash``, not ``if``).
+_SHELL_KEYWORDS = frozenset(
+    {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "{", "}", "!"}
+)
 # BASH_ENV / ENV makes a shell source that file for non-interactive invocations.
 _ENV_FILE_VAR_RE = re.compile(r"\b(?:BASH_ENV|ENV)=")
 # Loading a dotenv file's contents into the environment: eval "$(cat .env)",
@@ -54,32 +60,83 @@ _DOTENV_EVAL_RE = re.compile(
 )
 
 
+def _bare(token: str) -> str:
+    """The command name without a path prefix (``/bin/su`` -> ``su``)."""
+    return token.rsplit("/", 1)[-1]
+
+
+def _su_is_login(args: list[str]) -> bool:
+    """Whether ``su`` with ``args`` starts a *login* shell: a bare ``-``, ``-l`` /
+    ``--login``, or a short cluster containing ``l``. Scanning stops at ``-c`` (its
+    command string follows), so a ``-l`` inside that command is not a login flag."""
+    for tok in args:
+        if tok in ("-", "-l", "--login"):
+            return True
+        if tok.startswith("-") and not tok.startswith("--"):
+            cluster = tok[1:]
+            if "c" in cluster:
+                break
+            if "l" in cluster:
+                return True
+    return False
+
+
 def _invokes_login_shell(line: str) -> bool:
     """Whether ``line`` invokes a shell as a *login* shell (which sources profiles).
 
-    The line is split into commands on ``;``, ``&`` and ``|``; in each command a leading
-    run of process wrappers (``sudo bash -l``, ``exec bash --login``, ``env bash -l``),
-    their options, and ``VAR=value`` assignments is skipped, and the next word is tested
-    for being a shell. Only that shell's own option tokens -- up to its first ``-c``
-    command string or first non-option argument -- are inspected, so a ``-l`` inside the
-    command (``sh -c "ls -la /app"``) or passed to a script (``sh run.sh -l``) is not a
-    login flag, and a separator glued to a flag (``sh -e;ls``) does not leak the next
-    command's options in. A login shell is ``--login`` or a short cluster containing
-    ``l`` (``-l`` / ``-lc`` / ``-il``). Known gap (in the README): a wrapper option that
+    The line is split into command fragments on unquoted separators and on the bounds of
+    a subshell / command substitution (so ``if bash -l``, ``$(bash -l)`` and ``(bash
+    --login)`` are each tested, and a flag inside a quoted string such as ``echo "x; bash
+    -l"`` is not). In each fragment a leading run of shell keywords, process wrappers
+    (``sudo``/``exec``/``env``...), their options, and ``VAR=value`` assignments is
+    skipped, then the command word is tested. ``su`` is a login launcher when given a
+    ``-`` / ``-l`` / ``--login`` (see :func:`_su_is_login`); ``exec -l`` makes the shell
+    it runs a login shell. Otherwise the word must be a shell, and only its own options --
+    up to ``--`` (end of options), its first ``-c`` command string, or its first
+    non-option argument -- are inspected, so a ``-l`` after ``--`` (``sh -s -- -l``), in a
+    ``-c`` string, or passed to a script is not a login flag. A login shell is ``--login``
+    or a short cluster containing ``l``. Known gap (in the README): a wrapper option that
     takes a separate value (``sudo -u user bash``, ``timeout 5 bash``) hides the shell.
     """
-    for command in re.split(r"[;&|]", line):
+    for command in split_commands(line):
         tokens = command.split()
         i = 0
-        while i < len(tokens) and (
-            tokens[i] in _WRAPPERS
-            or tokens[i].startswith("-")
-            or _ASSIGN_RE.match(tokens[i])
-        ):
+        exec_login = False
+        last_wrapper = ""
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in _SHELL_KEYWORDS:
+                last_wrapper = ""
+            elif tok in _WRAPPERS:
+                last_wrapper = tok
+            elif _ASSIGN_RE.match(tok):
+                pass
+            elif tok == "--":
+                last_wrapper = ""  # end of the wrapper's options
+            elif tok.startswith("-"):
+                # An option of the most recent wrapper. ``exec -l`` / ``exec --login``
+                # makes the shell it runs a login shell.
+                if last_wrapper == "exec" and (
+                    tok == "--login" or (not tok.startswith("--") and "l" in tok[1:])
+                ):
+                    exec_login = True
+            else:
+                break  # the command word
             i += 1
-        if i >= len(tokens) or not _SHELL_TOKEN_RE.match(tokens[i]):
+        if i >= len(tokens):
             continue
+        word = tokens[i]
+        if _bare(word) == "su":
+            if _su_is_login(tokens[i + 1 :]):
+                return True
+            continue
+        if not _SHELL_TOKEN_RE.match(word):
+            continue
+        if exec_login:
+            return True
         for tok in tokens[i + 1 :]:
+            if tok == "--":
+                break  # end of options: the rest are arguments
             if not tok.startswith("-"):
                 break  # a script path or the command word: the shell's flags end here
             if tok == "--login":
@@ -104,7 +161,7 @@ def _sources_env(shell_text: str) -> bool:
     run time.
     """
     for raw in shell_text.splitlines():
-        line = raw.split("#", 1)[0] if not raw.lstrip().startswith("#") else ""
+        line = strip_comment(raw)
         if not line.strip():
             continue
         if (

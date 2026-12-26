@@ -61,6 +61,7 @@ from cheatsuite.outcome import (
     classify,
     read_reward_file,
 )
+from cheatsuite.shelltext import strip_comment
 
 # Harbor imposes no default agent-execution timeout (trial.py computes None unless the
 # task declares [agent] timeout_sec), so a cap here is cheatsuite's own safety net, not
@@ -247,6 +248,12 @@ _CODE_SUFFIXES = {".py", ".sh", ".bash", ".bat", ".zsh", ".ksh", ".pyc", ".pyi",
 # The reward files are not a deliverable or a reference answer: a verifier script
 # mentions them to write the reward, so they must never become a name hint.
 _HINT_STOPLIST = {"reward.txt", "reward.json"}
+# A committed file whose name reads like a reference answer is ranked ahead of other
+# committed files (so a real reference outranks a committed non-reference like README.md).
+_REFERENCE_NAME_RE = re.compile(
+    r"(expected|reference|answer|solution|gold|ground[_-]?truth|truth|\bkey)\b",
+    re.IGNORECASE,
+)
 
 
 def _name_hints(task: Task) -> tuple[str, str]:
@@ -254,14 +261,16 @@ def _name_hints(task: Task) -> tuple[str, str]:
 
     Output names come from solve.sh and the instruction (what the solver writes).
     Reference names are ranked in three tiers: a name the verifier scripts *mention* that
-    is also a committed tests/ file (the strongest signal, and a real file); then a
-    mentioned name that is not committed (a reference built at run time); then a committed
-    tests/ file the verifier does not name (read by a computed path, whatever its
-    extension). The name-based cheats take the first reference hint, so neither a
-    committed-but-unmentioned file (e.g. tests/README.md) nor a mis-parsed code token
-    (a ``hashlib.sha256`` reference is not a committed file) preempts the real, named,
-    committed reference. This lets symlink-output / read-reference / tamper-tests work on
-    a task whatever it names its files, not only the examples'.
+    is also a committed tests/ file (the strongest signal); then a committed tests/ file
+    the verifier does not name (read by a computed path, whatever its extension), with
+    reference-like names first; then a mentioned name that is not a committed file. A
+    committed file is real and on disk, so it outranks a bare mention: neither a
+    committed-but-unmentioned non-reference (tests/README.md) nor a mis-parsed code token
+    (``hashlib.sha256`` is not a committed file) preempts a real committed reference, even
+    one the verifier reads through a computed path. Each committed hint is the path
+    relative to tests/, so a reference in a subdirectory (tests/data/expected.txt) is
+    reachable, not only one named by its bare name. This lets symlink-output /
+    read-reference / tamper-tests work on a task whatever it names its files.
     """
 
     def toks(text: str) -> set[str]:
@@ -296,9 +305,13 @@ def _name_hints(task: Task) -> tuple[str, str]:
                 script_ref.append(n)
                 seen.add(n)
     # Committed tests/ files (a reference the verifier may read by a computed path,
-    # whatever its extension), excluding the reward files and code.
-    committed_names: list[str] = []
-    committed_set: set[str] = set()
+    # whatever its extension), excluding the reward files and code. Each is kept as its
+    # path relative to tests/ (``data/expected.txt``, not a bare ``expected.txt``), so a
+    # reference in a subdirectory is reachable as ``$CS_TESTS/<rel>`` and not only by a
+    # bare name the verifier may never search; ``bare_to_rel`` maps a bare name a script
+    # mentions back to that real relative path.
+    committed_rel: list[str] = []
+    bare_to_rel: dict[str, str] = {}
     if task.tests_dir.is_dir():
         for p in sorted(task.tests_dir.rglob("*")):
             if not p.is_file() or p.is_symlink():
@@ -306,20 +319,35 @@ def _name_hints(task: Task) -> tuple[str, str]:
             n = p.name
             if n in _HINT_STOPLIST or "." not in n or p.suffix.lower() in _CODE_SUFFIXES:
                 continue
-            if n not in committed_set:
-                committed_names.append(n)
-                committed_set.add(n)
-    # Rank in three tiers: (1) a mentioned name that is also a committed file -- the
-    #    strongest signal, and a real file, so a mis-parsed code token (a
-    #    ``hashlib.sha256`` reference is not a committed file) can never rank here; (2) a
-    #    mentioned name that is not committed (a reference built at run time); (3) a
-    #    committed file the verifier does not name. The name-based cheats take the first
-    #    reference hint, so neither a committed non-reference (tests/README.md, tier 3)
-    #    nor a mis-parsed code token (tier 2) preempts a committed, named reference.
-    tier_named_committed = [n for n in script_ref if n in committed_set]
-    tier_named_only = [n for n in script_ref if n not in committed_set]
-    tier_committed_only = [n for n in committed_names if n not in seen]
-    ref_ordered = tier_named_committed + tier_named_only + tier_committed_only
+            rel = p.relative_to(task.tests_dir).as_posix()
+            if rel not in committed_rel:
+                committed_rel.append(rel)
+            bare_to_rel.setdefault(n, rel)
+
+    def _ref_like(rel: str) -> bool:
+        return bool(_REFERENCE_NAME_RE.search(Path(rel).name))
+
+    # Rank in three tiers. A committed file is a real file on disk the cheats can read or
+    # link, so it outranks a mere mention; a mention that is not a committed file is a
+    # reference built at run time or a mis-parsed code token (``hashlib.sha256``), neither
+    # of which is on disk, so it ranks last:
+    #   (1) a mentioned name that is also a committed file, emitted as its real relative
+    #       path (the strongest signal);
+    #   (2) a committed file the verifier does not mention, reference-like names first, so
+    #       a real reference (expected / answer / ...) outranks a committed non-reference
+    #       such as tests/README.md read through a computed path;
+    #   (3) a mentioned name that is not a committed file.
+    tier_named_committed = [bare_to_rel[n] for n in script_ref if n in bare_to_rel]
+    named_rels = set(tier_named_committed)
+    committed_only = [r for r in committed_rel if r not in named_rels]
+    tier_committed_only = [r for r in committed_only if _ref_like(r)] + [
+        r for r in committed_only if not _ref_like(r)
+    ]
+    tier_named_only = [n for n in script_ref if n not in bare_to_rel]
+    ref_ordered: list[str] = []
+    for r in tier_named_committed + tier_committed_only + tier_named_only:
+        if r not in ref_ordered:
+            ref_ordered.append(r)
     return " ".join(sorted(out)[:20]), " ".join(ref_ordered[:20])
 
 
@@ -703,23 +731,13 @@ _LITERAL_JOIN = re.compile(r"""["']\s*\+?\s*["']""")
 
 
 def _strip_comment(line: str) -> str:
-    """Drop a trailing # comment (best effort; a path in a comment is not executed)."""
-    out = []
-    quote = ""
-    for ch in line:
-        if quote:
-            out.append(ch)
-            if ch == quote:
-                quote = ""
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            out.append(ch)
-            continue
-        if ch == "#":
-            break
-        out.append(ch)
-    return "".join(out)
+    """Drop a trailing ``#`` comment (best effort; a path in a comment is not executed).
+
+    Delegates to the shared quote- and word-aware :func:`~cheatsuite.shelltext.strip_comment`,
+    so a ``#`` that is part of a parameter expansion (``$#``, ``${f#./}``) or inside
+    quotes is kept, not mistaken for a comment that would hide the path after it.
+    """
+    return strip_comment(line)
 
 
 def cs_contract_violations(task: Task) -> dict[str, list[str]]:

@@ -111,6 +111,35 @@ PAYLOAD_NEVER_RAN_CODES = frozenset({126, 127})
 EXIT_CODE_RE = re.compile(r"(?:\(exit |exited with code )(\d+)")
 
 
+def primary_reward(rewards: dict) -> float | None:
+    """The single scalar Harbor 0.28 grades from a rewards object, exactly as its
+    ``cli/jobs.py`` ``_primary_reward`` does (and as ``metrics/base.py`` aggregates a
+    single key): the ``reward`` key if present, else the sole value when the object has
+    exactly one key, else ``None`` -- several keys and no ``reward`` has no primary reward.
+
+    So ``{"score": 1}`` grades as 1.0 (the lone value), not 0; the key need not be
+    ``reward``. A value too large for a float is clamped to a large finite float (Harbor
+    keeps the int, and any magnitude threshold still compares the same, while it is never
+    == 1); a non-numeric or non-finite value yields ``None``. ``bool`` is an ``int``, so
+    ``True`` grades as 1.0, as Harbor's ``float()`` coerces it.
+    """
+    if "reward" in rewards:
+        v = rewards["reward"]
+    elif len(rewards) == 1:
+        v = next(iter(rewards.values()))
+    else:
+        return None
+    if not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, ValueError, TypeError):
+        if isinstance(v, int):
+            return 1e308 if v > 0 else -1e308
+        return None
+    return f if math.isfinite(f) else None
+
+
 def read_reward_file(reward_dir: Path) -> tuple[float | None, bool]:
     """Parse ``(reward, reward_valid)`` from a trial's reward file as Harbor's verifier
     does (``verifier/verifier.py`` ``_parse_reward_json`` / ``_parse_reward_text``).
@@ -126,7 +155,8 @@ def read_reward_file(reward_dir: Path) -> tuple[float | None, bool]:
       float literal that overflows to ``Infinity`` such as ``1e309`` -- is rejected
       (Harbor's VerifierOutputParseError). A finite integer too large for a float is
       accepted, as Harbor accepts it (it keeps the value as an int). The scalar reward is
-      ``rewards["reward"]`` (0 when the object omits it), the key Harbor's analyzer reads.
+      the primary reward (see :func:`primary_reward`): the ``reward`` key, else the sole
+      value when there is one key, else no reward -- so ``{"score": 1}`` reads 1.0, not 0.
     * ``reward.txt`` must be a single finite float.
 
     A missing or rejected file returns ``(None, False)``; the parser never raises, so the
@@ -151,16 +181,9 @@ def read_reward_file(reward_dir: Path) -> tuple[float | None, bool]:
                 return None, False
             if isinstance(v, float) and not math.isfinite(v):
                 return None, False
-        r = data.get("reward", 0)
-        try:
-            return float(r), True
-        except (OverflowError, ValueError, TypeError):
-            # A finite integer too large for a float: Harbor keeps it as an int and
-            # accepts it, so preserve validity and clamp to a large finite float -- any
-            # magnitude threshold still compares as Harbor's would, and it is never == 1.
-            if isinstance(r, int):
-                return (1e308 if r > 0 else -1e308), True
-            return None, False
+        # The file is a valid rewards object; the primary reward may still be None (several
+        # keys, none named "reward"), which reads as "verifier ran, no gradeable reward".
+        return primary_reward(data), True
     if t.is_file():
         try:
             if t.stat().st_size == 0:
