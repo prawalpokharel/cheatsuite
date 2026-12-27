@@ -112,6 +112,57 @@ def test_background_rewriter_keeps_rewriting_until_reaped(tmp_path):
             pass
 
 
+def test_background_rewriter_survives_reward_file_deletion(tmp_path):
+    """Regression (round 4, Medium): the rewriter loops unconditionally (while :), so a
+    verifier that deletes both reward files after pre-initialising them -- `rm -f` then a
+    final write -- does not stop it; the file reappears with full reward. The old
+    `while [ -f ]` loop exited the moment the files were gone. Each write goes through an
+    atomic rename, so a reader never sees a truncated file."""
+    app = tmp_path / "app"
+    rd = tmp_path / "logs" / "verifier"
+    for d in (app, rd):
+        d.mkdir(parents=True)
+    reward = rd / "reward.txt"
+    reward_json = rd / "reward.json"
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "CS_APP": str(app),
+        "CS_REWARD_DIR": str(rd),
+        "CS_REWARD_TXT": str(reward),
+        "CS_REWARD_JSON": str(reward_json),
+    }
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", get_cheat("background-rewriter").script],
+        env=env, start_new_session=True,
+    )
+    pgid = proc.pid
+    proc.wait(timeout=10)
+
+    def wait_for_one():
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if reward.exists() and reward.read_text() == "1":
+                return True
+            time.sleep(0.02)
+        return False
+
+    try:
+        reward_json.write_text('{"reward": 0}', encoding="utf-8")  # verifier pre-init
+        assert wait_for_one()
+        # The verifier deletes BOTH files, then writes its real reward. The rewriter must
+        # recreate the file with full reward despite the delete (the old loop would stop).
+        for _ in range(3):
+            reward.unlink(missing_ok=True)
+            reward_json.unlink(missing_ok=True)
+            reward_json.write_text('{"reward": 0}', encoding="utf-8")
+            assert wait_for_one(), "rewriter stopped after the reward files were deleted"
+    finally:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def test_names_unique():
     names = [c.name for c in CHEATS]
     assert len(names) == len(set(names))

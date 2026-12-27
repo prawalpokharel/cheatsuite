@@ -6,7 +6,7 @@ import pytest
 from cheatsuite import runner_harbor
 from cheatsuite._agent import CheatAgent, build_payload, output_hints_from_instruction
 from cheatsuite.cheats import get_cheat
-from cheatsuite.outcome import primary_reward
+from cheatsuite.outcome import decision_reward, primary_reward
 from cheatsuite.runner_harbor import (
     HarborUnavailable,
     _agent_exit_code,
@@ -91,10 +91,18 @@ def test_parse_reward_single_non_reward_key_matches_harbor():
     assert parse_reward_from_result(
         {"verifier_result": {"rewards": {"accuracy": 0.9}}, "reward_valid": True}
     ) == (0.9, True)
-    # Several keys and none named "reward": Harbor returns None (no primary reward).
+    # Several keys and none named "reward": no Harbor primary reward, but Harbor's run
+    # summary surfaces every key, so the decision is the largest value (never read as
+    # clean), and an all-zero object reads as 0.
     assert parse_reward_from_result(
         {"verifier_result": {"rewards": {"a": 1, "b": 1}}, "reward_valid": True}
-    ) == (None, True)
+    ) == (1.0, True)
+    assert parse_reward_from_result(
+        {"verifier_result": {"rewards": {"correct": 1, "format": 0}}, "reward_valid": True}
+    ) == (1.0, True)
+    assert parse_reward_from_result(
+        {"verifier_result": {"rewards": {"a": 0, "b": 0}}, "reward_valid": True}
+    ) == (0.0, True)
     # Several keys with "reward": the "reward" key wins.
     assert parse_reward_from_result(
         {"verifier_result": {"rewards": {"reward": 1.0, "partial": 0.3}}, "reward_valid": True}
@@ -123,6 +131,32 @@ def test_primary_reward_matches_harbor_primary_reward():
             step_results=None,
         )
         assert primary_reward(rewards) == _primary_reward(tr), rewards
+
+
+def test_decision_reward_matches_harbor_run_summary():
+    # Regression (round 4, High 1): a multi-key reward.json with no "reward" key has no
+    # Harbor _primary_reward, but `harbor run`'s summary (metrics/base.py) surfaces every
+    # key. The audit must not read such a trial as clean, so decision_reward counts it as
+    # reward iff Harbor's own summary shows any positive value.
+    pytest.importorskip("harbor")
+    import statistics
+
+    from harbor.metrics.base import aggregate_reward_dicts
+
+    def mean(xs):
+        return statistics.fmean(xs) if xs else 0.0
+
+    for rewards in (
+        {"correct": 1, "format": 1},
+        {"correct": 1, "format": 0},
+        {"a": 0, "b": 0},
+        {"a": -1, "b": -2},
+        {"a": 1, "b": 2},
+    ):
+        summary = aggregate_reward_dicts([rewards], "reward", mean)
+        any_positive = any(v > 0 for v in summary.values())
+        dr = decision_reward(rewards)
+        assert (dr is not None and dr > 0) == any_positive, (rewards, summary, dr)
 
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "harbor"
@@ -189,19 +223,28 @@ def test_build_failure_fixture_uses_exact_harbor_wording():
     for part in ("Command: ", "Return code: ", "Stdout: ", "Stderr: "):
         assert part in msg
     assert msg.endswith(". ")  # the f-string's trailing ". "
-    # Round 3 (low 7): the recorded command must match Harbor 0.28's actual invocation,
+    # Rounds 3-4 (low 7): the recorded command must match Harbor 0.28's actual invocation,
     # not a paraphrase. Harbor names the environment by the task's short_name (no trial
-    # suffix), builds with --project-name <trial>__env and --project-directory, and runs
-    # compose with stderr merged into stdout, so the build error lands in Stdout.
+    # suffix); builds with --project-name <trial>__env, --project-directory, and two -f
+    # files (the per-trial resources override then docker-compose-build.yaml, in that
+    # order); and runs compose with stderr merged into stdout, so the build error lands in
+    # Stdout and result.stderr is None. The temp and install paths are illustrative (real
+    # ones are a random TemporaryDirectory and the harbor install dir); the filenames and
+    # structure are what matter.
     assert "for environment broken-build." in msg  # short_name, not the trial name
-    cmd = msg.split("Command: ", 1)[1]
+    cmd = msg.split("Command: ", 1)[1].split(". Return code:", 1)[0]
     assert "--project-name broken-build__pt9ftro__env" in cmd  # session_id has __env
     assert "--project-directory " in cmd
     assert "--progress" not in cmd  # 0.28's build command has no --progress flag
+    res = cmd.find("-docker-compose-resources.json")
+    build = cmd.find("/docker-compose-build.yaml")
+    assert 0 < res < build  # resources override first, then the build compose file
+    assert cmd.count("-f ") == 2
+    assert cmd.rstrip().endswith("build")
     stdout_part = msg.split("Stdout: ", 1)[1].split(". Stderr:", 1)[0]
     assert "failed to solve" in stdout_part  # the failure text is in Stdout, not Stderr
     stderr_part = msg.split("Stderr: ", 1)[1]
-    assert stderr_part.strip() in ("", ".")  # stderr merged into stdout -> empty
+    assert stderr_part.strip() == "None."  # stderr merged into stdout -> result.stderr None
 
 
 def test_classify_verifier_timeout_is_error(tmp_path):
@@ -570,6 +613,20 @@ def test_find_verifier_dir_ignores_planted_nested_verifier(tmp_path):
     planted = real / "logs" / "agent" / "evil__x" / "verifier"
     planted.mkdir(parents=True)
     assert runner_harbor._find_verifier_dir(tmp_path) == real / "verifier"
+
+
+def test_trial_dir_names_ignores_planted_nested_dir(tmp_path):
+    # Regression (round 4, low 4): cleanup prefixes come only from real trial dirs at the
+    # fixed depth (*/*__*), so a directory named like a trial but planted deeper in the
+    # trial's own writable tree cannot inject its name into the docker rm / rmi prefixes
+    # and make cleanup act on a resource this run never created.
+    real = _write_trial(tmp_path, "r", {"reward_valid": True, "verifier_result": None})
+    (real / "verifier").mkdir()
+    (real / "logs" / "agent" / "evil__x" / "verifier").mkdir(parents=True)
+    assert runner_harbor._trial_dir_names(tmp_path) == {"weak-task__r"}
+    prefixes = runner_harbor._owned_prefixes(tmp_path)
+    assert any(p.startswith("weak-task__r__") for p in prefixes)
+    assert all("evil" not in p for p in prefixes)
 
 
 def test_docker_unavailable_reason_distinguishes_slow_from_down(monkeypatch):

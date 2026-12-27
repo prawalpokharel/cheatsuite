@@ -67,17 +67,19 @@ def _bare(token: str) -> str:
 
 def _su_is_login(args: list[str]) -> bool:
     """Whether ``su`` with ``args`` starts a *login* shell: a bare ``-``, ``-l`` /
-    ``--login``, or a short cluster containing ``l``. Scanning stops at ``-c`` (its
-    command string follows), so a ``-l`` inside that command is not a login flag."""
+    ``--login``, or a short cluster containing ``l`` (``-lc`` included). A cluster is
+    tested for ``l`` before ``-c`` ends the scan, so ``su -lc cmd user`` is a login shell;
+    scanning still stops at a ``-c`` with no ``l`` in the same cluster, so a ``-l`` in the
+    command string that follows is not read as a login flag."""
     for tok in args:
         if tok in ("-", "-l", "--login"):
             return True
         if tok.startswith("-") and not tok.startswith("--"):
             cluster = tok[1:]
-            if "c" in cluster:
-                break
             if "l" in cluster:
                 return True
+            if "c" in cluster:
+                break
     return False
 
 

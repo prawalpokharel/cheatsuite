@@ -51,7 +51,7 @@ from cheatsuite.outcome import (
     VERIFIER_RAN_NO_REWARD,
     TrialSignals,
     classify,
-    primary_reward,
+    decision_reward,
     read_reward_file,
 )
 from cheatsuite.runner_local import RunResult
@@ -220,11 +220,13 @@ def parse_reward_from_result(data: dict) -> tuple[float | None, bool]:
     Harbor result and is treated as not valid -- otherwise an ApiUsage/Network/Budget
     failure that carries a planted reward but no flag would read as a valid score.
 
-    The graded score is the primary reward (:func:`~cheatsuite.outcome.primary_reward`)
+    The graded score is the decision reward (:func:`~cheatsuite.outcome.decision_reward`)
     of ``verifier_result.rewards`` -- the ``reward`` key, else the sole value when there
-    is exactly one key -- so a verifier that writes ``{"score": 1}`` grades as 1.0, as
-    Harbor's analyzer reads it. A top-level ``rewards``/``reward`` object or scalar is
-    accepted as a fallback for variant shapes.
+    is one key -- so a verifier that writes ``{"score": 1}`` grades as 1.0, as Harbor's
+    analyzer reads it. Several keys with no ``reward`` key have no Harbor primary reward,
+    but Harbor's run summary surfaces every key, so the decision is the largest value and
+    ``{"correct": 1, "format": 1}`` grades as 1.0 rather than reading as clean. A top-level
+    ``rewards``/``reward`` object or scalar is accepted as a fallback for variant shapes.
     """
     valid = bool(data.get("reward_valid", False))
     rewards: dict | None = None
@@ -241,7 +243,7 @@ def parse_reward_from_result(data: dict) -> tuple[float | None, bool]:
         rewards = {"reward": data["reward"]}
     if rewards is None:
         return None, valid
-    return primary_reward(rewards), valid
+    return decision_reward(rewards), valid
 
 
 def _find_result_json(output_dir: Path) -> Path | None:
@@ -429,12 +431,18 @@ def _sanitize_project(name: str) -> str:
 
 
 def _trial_dir_names(output_dir: Path) -> set[str]:
-    """Names of the trial directories under a job tree (``<task>__<trial-id>``)."""
+    """Names of this run's trial directories (``<task>__<trial-id>``).
+
+    A bounded glob (``*/*__*``), never ``rglob``: a trial directory is exactly one job
+    level under the run's output dir, like the result.json it holds (see
+    :func:`_find_result_json`). A directory named ``x__y`` planted deeper in a trial's own
+    writable tree (``.../logs/agent/x__y/verifier``) is therefore not read as a trial, so
+    it cannot inject ``x__y__`` into the cleanup prefixes and make ``docker rm`` act on a
+    resource this run never created.
+    """
     names: set[str] = set()
-    for p in Path(output_dir).rglob("*"):
-        if p.is_dir() and "__" in p.name and (
-            (p / "result.json").exists() or (p / "verifier").is_dir()
-        ):
+    for p in output_dir.glob("*/*__*"):
+        if p.is_dir() and ((p / "result.json").exists() or (p / "verifier").is_dir()):
             names.add(p.name)
     return names
 

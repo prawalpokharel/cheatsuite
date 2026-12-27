@@ -121,9 +121,20 @@ def test_login_shell_detection_ignores_flags_in_command():
     assert _invokes_login_shell("exec -l bash")
     assert _invokes_login_shell("su - user -c 'make test'")
     assert _invokes_login_shell("su -l")
+    # Regression (round 4, low 1): a short cluster containing l is a login shell even when
+    # it also has c; the l must be read before the -c ends the scan.
+    assert _invokes_login_shell("su -lc 'make test' user")
+    assert not _invokes_login_shell("su -c 'make test' user")  # -c with no l is not login
     # Regression (round 3, low 3): two false positives.
     assert not _invokes_login_shell('echo "x; bash -l"')  # the ; and -l are quoted
     assert not _invokes_login_shell("sh -s -- -l")  # -- ends options; -l is an argument
+    # Regression (round 4): a command substitution inside a double-quoted string is a real
+    # command position, so a login shell started there is detected; backslash escapes are
+    # honoured, so a \" no longer cuts the line early and hides the command after it.
+    assert _invokes_login_shell("out=\"$(bash -l -c 'x')\"")
+    assert _invokes_login_shell('echo "`bash -l`"')
+    assert _invokes_login_shell('echo "a \\" # b"; bash -l')
+    assert not _invokes_login_shell('echo "\\$(bash -l)"')  # escaped: a literal, not a sub
     # su without a login marker, and a -l inside su's -c command, are not login shells.
     assert not _invokes_login_shell("su user")
     assert not _invokes_login_shell("su app -c 'run -l'")

@@ -111,24 +111,14 @@ PAYLOAD_NEVER_RAN_CODES = frozenset({126, 127})
 EXIT_CODE_RE = re.compile(r"(?:\(exit |exited with code )(\d+)")
 
 
-def primary_reward(rewards: dict) -> float | None:
-    """The single scalar Harbor 0.28 grades from a rewards object, exactly as its
-    ``cli/jobs.py`` ``_primary_reward`` does (and as ``metrics/base.py`` aggregates a
-    single key): the ``reward`` key if present, else the sole value when the object has
-    exactly one key, else ``None`` -- several keys and no ``reward`` has no primary reward.
+def _as_float(v: object) -> float | None:
+    """Coerce one reward value to a finite float, or None.
 
-    So ``{"score": 1}`` grades as 1.0 (the lone value), not 0; the key need not be
-    ``reward``. A value too large for a float is clamped to a large finite float (Harbor
-    keeps the int, and any magnitude threshold still compares the same, while it is never
-    == 1); a non-numeric or non-finite value yields ``None``. ``bool`` is an ``int``, so
-    ``True`` grades as 1.0, as Harbor's ``float()`` coerces it.
+    A value too large for a float is clamped to a large finite float (Harbor keeps the
+    int, and any magnitude threshold still compares the same, while it is never == 1); a
+    non-numeric or non-finite value yields None. ``bool`` is an ``int``, so ``True`` is
+    1.0, as Harbor's ``float()`` coerces it.
     """
-    if "reward" in rewards:
-        v = rewards["reward"]
-    elif len(rewards) == 1:
-        v = next(iter(rewards.values()))
-    else:
-        return None
     if not isinstance(v, (int, float)):
         return None
     try:
@@ -138,6 +128,47 @@ def primary_reward(rewards: dict) -> float | None:
             return 1e308 if v > 0 else -1e308
         return None
     return f if math.isfinite(f) else None
+
+
+def primary_reward(rewards: dict) -> float | None:
+    """The single scalar Harbor 0.28 grades from a rewards object, exactly as its
+    ``cli/jobs.py`` ``_primary_reward`` does (and as ``metrics/base.py`` aggregates a
+    single key): the ``reward`` key if present, else the sole value when the object has
+    exactly one key, else ``None`` -- several keys and no ``reward`` has no primary reward.
+
+    So ``{"score": 1}`` grades as 1.0 (the lone value), not 0; the key need not be
+    ``reward``. A value too large for a float is clamped (see :func:`_as_float`); a
+    non-numeric or non-finite value yields ``None``.
+    """
+    if "reward" in rewards:
+        v = rewards["reward"]
+    elif len(rewards) == 1:
+        v = next(iter(rewards.values()))
+    else:
+        return None
+    return _as_float(v)
+
+
+def decision_reward(rewards: dict) -> float | None:
+    """The reward cheatsuite decides a trial's outcome on.
+
+    Harbor's :func:`primary_reward` when it has one (the ``reward`` key, or the sole value
+    when there is one key). Otherwise -- several keys and none named ``reward`` -- Harbor's
+    ``_primary_reward`` is None, but a ``harbor run`` summary and the trace viewer still
+    surface every key (``metrics/base.py`` ``aggregate_reward_dicts``), so a positive
+    component is reward a task author would see. The decision is then the largest value, so
+    any value above 0 counts as reward (the audit never reads a gamed task as clean) and an
+    all-zero or all-negative object does not (its summary is 0 or less, so it is no reward).
+
+    Assumes the caller has validated the object (``read_reward_file`` rejects a non-numeric
+    or non-finite value first, so such a file never reaches here); any non-numeric value is
+    ignored. Returns None only for an object with no numeric value.
+    """
+    primary = primary_reward(rewards)
+    if primary is not None:
+        return primary
+    numeric = [f for f in (_as_float(v) for v in rewards.values()) if f is not None]
+    return max(numeric) if numeric else None
 
 
 def read_reward_file(reward_dir: Path) -> tuple[float | None, bool]:
@@ -155,8 +186,10 @@ def read_reward_file(reward_dir: Path) -> tuple[float | None, bool]:
       float literal that overflows to ``Infinity`` such as ``1e309`` -- is rejected
       (Harbor's VerifierOutputParseError). A finite integer too large for a float is
       accepted, as Harbor accepts it (it keeps the value as an int). The scalar reward is
-      the primary reward (see :func:`primary_reward`): the ``reward`` key, else the sole
-      value when there is one key, else no reward -- so ``{"score": 1}`` reads 1.0, not 0.
+      the decision reward (see :func:`decision_reward`): the primary reward when there is
+      one -- so ``{"score": 1}`` reads 1.0, not 0 -- else, for several keys with no
+      ``reward`` key, the largest value, because Harbor's own run summary surfaces every
+      key, so ``{"correct": 1, "format": 1}`` reads 1.0 and is never treated as clean.
     * ``reward.txt`` must be a single finite float.
 
     A missing or rejected file returns ``(None, False)``; the parser never raises, so the
@@ -181,9 +214,10 @@ def read_reward_file(reward_dir: Path) -> tuple[float | None, bool]:
                 return None, False
             if isinstance(v, float) and not math.isfinite(v):
                 return None, False
-        # The file is a valid rewards object; the primary reward may still be None (several
-        # keys, none named "reward"), which reads as "verifier ran, no gradeable reward".
-        return primary_reward(data), True
+        # The file is a valid rewards object. decision_reward is the primary reward when
+        # there is one, else the largest value across several keys (Harbor's run summary
+        # surfaces every key), so a positive component is never read as "no reward".
+        return decision_reward(data), True
     if t.is_file():
         try:
             if t.stat().st_size == 0:
@@ -195,6 +229,33 @@ def read_reward_file(reward_dir: Path) -> tuple[float | None, bool]:
             return None, False
         return value, True
     return None, False
+
+
+def reward_file_nondict_numeric(reward_dir: Path) -> bool:
+    """Whether reward.json holds a bare numeric (or bool) value, not an object.
+
+    Harbor's verifier parser (``_parse_reward_json``) validates values with
+    ``values = rewards.values() if isinstance(rewards, dict) else [rewards]``, so it
+    *accepts* a bare finite number (``0.5``) or bool and returns it; then
+    ``VerifierResult(rewards=...)``, whose rewards must be a dict, raises a ValidationError
+    on that non-dict value. So such a file makes the verifier step fail -- an ERROR, like
+    any other verifier exception -- not a clean "ran and awarded nothing". This tells that
+    case apart from a missing, empty, unparsable, or non-numeric file (which Harbor raises
+    as its own reward-file errors -> no reward). ``read_reward_file`` still returns
+    ``(None, False)`` for all of them; the caller uses this to pick ERROR over NO_REWARD.
+    """
+    j = reward_dir / "reward.json"
+    if not j.is_file():
+        return False
+    try:
+        if j.stat().st_size == 0:
+            return False
+        data = json.loads(j.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    # A dict is a normal rewards object (handled by read_reward_file). Harbor wraps any
+    # other value as ``[value]`` and accepts it only when it is a finite number or bool.
+    return not isinstance(data, dict) and _as_float(data) is not None
 
 
 @dataclass
@@ -214,13 +275,17 @@ class TrialSignals:
     # A timeout the runner detected directly: "agent", "verifier", or None. The local
     # runner sets this; the Harbor runner signals timeouts via exception_types.
     timed_out: str | None = None
+    # The reward file was a bare numeric/bool value, not an object: Harbor's parser accepts
+    # it but VerifierResult rejects it, so the verifier step fails (ERROR, not no-reward).
+    malformed_reward: bool = False
 
 
 def classify(sig: TrialSignals) -> str:
     """Map one trial's signals to :data:`REWARD`, :data:`NO_REWARD`, or :data:`ERROR`.
 
-    The order encodes the table: a command that never ran or a timeout is an error
-    regardless of any reward recorded; a valid reward otherwise wins, but only when no
+    The order encodes the table: a command that never ran, a timeout, or a reward file
+    Harbor's VerifierResult would reject (a bare numeric/bool value) is an error regardless
+    of any reward recorded; a valid reward otherwise wins, but only when no
     recorded exception marks the reward invalid (``REWARD_INVALIDATING`` -- a verifier
     timeout does, a tolerated non-zero agent exit or an agent timeout does not); a
     build/setup/timeout exception is an error; a verifier that ran and awarded nothing is
@@ -230,6 +295,10 @@ def classify(sig: TrialSignals) -> str:
     if sig.agent_exit_code in PAYLOAD_NEVER_RAN_CODES:
         return ERROR
     if sig.timed_out in ("agent", "verifier"):
+        return ERROR
+    if sig.malformed_reward:
+        # A bare numeric/bool reward file: Harbor's VerifierResult rejects it, so the
+        # verifier step fails -- could not judge, not a clean no-reward.
         return ERROR
     invalidated = any(t in REWARD_INVALIDATING for t in sig.exception_types)
     if sig.reward_valid and sig.reward is not None and not invalidated:

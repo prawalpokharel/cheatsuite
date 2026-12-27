@@ -10,6 +10,7 @@ from cheatsuite.outcome import (
     TrialSignals,
     classify,
     read_reward_file,
+    reward_file_nondict_numeric,
 )
 
 
@@ -27,6 +28,27 @@ def test_reward_file_errors_are_no_reward():
     # verifier.py raises these AFTER running: missing / empty / unparsable reward file.
     for t in VERIFIER_RAN_NO_REWARD:
         assert classify(TrialSignals(exception_types=(t,))) == NO_REWARD, t
+
+
+def test_bare_numeric_reward_json_is_error_not_no_reward(tmp_path):
+    # Regression (round 4, low 2): a bare numeric/bool reward.json is accepted by Harbor's
+    # verifier parser but rejected by VerifierResult (rewards must be an object), so the
+    # verifier step fails -> ERROR, matching the Harbor runner, not the local runner's old
+    # NO_REWARD. A non-numeric, non-finite, or container value is a parser error (Harbor's
+    # VerifierOutputParseError) -> no reward, and stays NO_REWARD.
+    def shape(text):
+        (tmp_path / "reward.json").write_text(text, encoding="utf-8")
+        mal = reward_file_nondict_numeric(tmp_path)
+        reward, valid = read_reward_file(tmp_path)
+        return classify(
+            TrialSignals(reward=reward, reward_valid=valid, verifier_ran=True, malformed_reward=mal)
+        )
+
+    for bare in ("0.5", "1", "0", "true"):  # Harbor accepts the value, VerifierResult rejects
+        assert shape(bare) == ERROR, bare
+    for other in ('"x"', "null", "[1, 2]", "1e309"):  # parser rejects -> no reward
+        assert shape(other) == NO_REWARD, other
+    assert shape('{"a": 1}') == REWARD  # a real object is unaffected
 
 
 def test_build_and_setup_failures_are_error():
@@ -93,8 +115,14 @@ def test_read_reward_file_matches_harbor_checks(tmp_path):
     assert rj('{"score": 1}') == (1.0, True)
     assert rj('{"accuracy": 0.5}') == (0.5, True)
     assert rj('{"reward": 1, "partial": 0.3}') == (1.0, True)  # several keys -> "reward"
-    # Several keys and none named "reward": a valid rewards object with no primary reward.
-    assert rj('{"a": 1, "b": 2}') == (None, True)
+    # Several keys and none named "reward": no Harbor primary reward, but the decision is
+    # the largest value (Harbor's run summary surfaces every key), so a positive component
+    # counts as reward and an all-zero or all-negative object does not.
+    assert rj('{"a": 1, "b": 2}') == (2.0, True)
+    assert rj('{"correct": 1, "format": 1}') == (1.0, True)
+    assert rj('{"correct": 1, "format": 0}') == (1.0, True)
+    assert rj('{"a": 0, "b": 0}') == (0.0, True)
+    assert rj('{"a": -1, "b": -2}') == (-1.0, True)
     # Rejected the way Harbor's verifier rejects (-> no valid reward):
     assert rt("inf") == (None, False)          # non-finite text
     assert rt("nan") == (None, False)

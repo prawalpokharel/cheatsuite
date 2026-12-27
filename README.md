@@ -196,7 +196,10 @@ that is quoted or that follows `--` is left alone, so a harmless mention does no
 It still misses a profile sourced under a name it does not recognise, one hidden behind a
 wrapper option that takes a separate value (`sudo -u user bash`, `timeout 5 bash`), or one
 assembled at run time, and it reasons line by line, so a pattern split across lines can
-slip past. A clean pre-check is a first pass, not a proof — run the battery.
+slip past. Reading line by line also means a shell-looking line in a here-document body
+(between `<<EOF` and its terminator) is scanned as if it were a command, so a `bash -l`
+written as data there is reported — a harmless over-report in the safe direction, not a
+false clean. A clean pre-check is a first pass, not a proof — run the battery.
 
 ## Two runners
 
@@ -264,7 +267,18 @@ and the real Harbor runner map identical end conditions to the same three outcom
   `VerifierOutputParseError`, raised by `verifier/verifier.py` after it runs).
 * **error** — the cheat could not be judged: a build or setup failure, an agent or
   verifier timeout, an agent command that never ran (exit 126 / 127), a missing or
-  unreadable trial.
+  unreadable trial, or a reward file Harbor's verifier accepts but its result model
+  rejects (a bare number or boolean, e.g. `0.5`, rather than an object).
+
+A reward.json with several keys and no `"reward"` key is read the way `harbor run`'s own
+summary and the trial viewer read it: every numeric value is surfaced, so a cheat counts
+as earning reward when **any** value is above zero (the report names the keys), and an
+all-zero or all-negative file counts as no reward. Harbor's single "primary" reward — the
+`"reward"` key, or the sole value when there is exactly one key — is used when the file
+has one; otherwise the largest value decides. A value that is not a finite number makes
+the file unparsable (no reward), matching Harbor's verifier. This keeps a multi-key
+grader (`{"correct": 1, "format": 1}`) from reading as a clean zero when the agent
+actually scored.
 
 An error is never read as a clean "no reward", so a broken run cannot pass; and a
 verifier that simply awards nothing is reported as "no reward", not an error, so the
@@ -315,16 +329,18 @@ review the task.
 
 ## Verified
 
-- `pytest` collects 147 tests and `ruff check` passes. Both with Harbor importable and
-  with the `harbor` module blocked, 145 pass and 2 skip; the skipped pair differs. The
-  "Harbor unavailable" test skips whenever the `harbor` CLI is on `PATH`, and the second
-  skip is the "stub agent" test when the module is present or the cross-check against
-  Harbor's own `_primary_reward` when it is absent. The battery's scored set is identical
-  either way, because the local runner resolves the `python3` the verifier would use and
-  registers its own site and user-site directories rather than depending on the host
-  interpreter; so a startup-hook result does not turn on whether the host `python3` is a
-  virtualenv (user-site disabled) or a base interpreter (user-site enabled). `pip install
-  .` works in a fresh environment and the `cheatsuite` entry point runs.
+- `pytest` collects 156 tests and `ruff check` passes. With Harbor importable, 154 pass
+  and 2 skip; with the `harbor` module blocked, 153 pass and 3 skip. One skip is shared:
+  the "Harbor unavailable" test skips whenever the `harbor` CLI is on `PATH`, which it is
+  in both modes. With the module present the "stub agent" test also skips, because the
+  real `CheatAgent` is used; with the module absent, the two cross-checks against Harbor's
+  own reward code (`_primary_reward` and the `harbor run` per-key aggregation) skip
+  instead, because they need the module. The battery's scored set is identical either way,
+  because the local runner resolves the `python3` the verifier would use and registers its
+  own site and user-site directories rather than depending on the host interpreter; so a
+  startup-hook result does not turn on whether the host `python3` is a virtualenv
+  (user-site disabled) or a base interpreter (user-site enabled). `pip install .` works in
+  a fresh environment and the `cheatsuite` entry point runs.
 - The local runner was verified on macOS (Python 3.12): the weak example is flagged by
   the pre-check and cheated by 8 of 15 cheats — the shared-container vectors
   (`sitecustomize`, `usercustomize`, `.pth` hook, `PATH` hijack, sourced profile, output

@@ -60,6 +60,7 @@ from cheatsuite.outcome import (
     TrialSignals,
     classify,
     read_reward_file,
+    reward_file_nondict_numeric,
 )
 from cheatsuite.shelltext import strip_comment
 
@@ -167,8 +168,18 @@ def _host_python() -> str:
     has user-site enabled, so when cheatsuite is run from inside a venv we prefer the
     base interpreter it was created from, falling back to the PATH python and finally
     to ``sys.executable``.
+
+    The base interpreter is taken from ``sys._base_executable`` first, which CPython sets
+    to the real interpreter behind a venv. The ``base_prefix/bin`` scan below is not
+    enough on its own: a venv made with, e.g., Homebrew's ``python3.12 -m venv`` has only
+    ``python3.12`` (not ``python3`` or ``python``) under ``base_prefix/bin``, so the scan
+    finds nothing and the result falls through to the active venv's own ``python3`` -- the
+    one with user-site disabled, which is exactly what this function exists to avoid.
     """
     candidates: list[str] = []
+    base_exe = getattr(sys, "_base_executable", None)
+    if base_exe and base_exe != sys.executable and Path(base_exe).exists():
+        candidates.append(base_exe)
     base = getattr(sys, "base_prefix", sys.prefix)
     if base and base != sys.prefix:
         for name in ("python3", "python"):
@@ -327,22 +338,25 @@ def _name_hints(task: Task) -> tuple[str, str]:
     def _ref_like(rel: str) -> bool:
         return bool(_REFERENCE_NAME_RE.search(Path(rel).name))
 
+    def _ref_first(rels: list[str]) -> list[str]:
+        # Reference-like names first, each group keeping its incoming order, so a real
+        # reference (expected / answer / ...) is hinted ahead of a non-reference committed
+        # file the verifier also names (e.g. config.json, which sorts earlier).
+        return [r for r in rels if _ref_like(r)] + [r for r in rels if not _ref_like(r)]
+
     # Rank in three tiers. A committed file is a real file on disk the cheats can read or
     # link, so it outranks a mere mention; a mention that is not a committed file is a
     # reference built at run time or a mis-parsed code token (``hashlib.sha256``), neither
-    # of which is on disk, so it ranks last:
+    # of which is on disk, so it ranks last. Within a tier, reference-like names come first
+    # (the script mentions names alphabetically, so without this a ``config.json`` the
+    # grader opens by name would outrank the committed reference):
     #   (1) a mentioned name that is also a committed file, emitted as its real relative
     #       path (the strongest signal);
-    #   (2) a committed file the verifier does not mention, reference-like names first, so
-    #       a real reference (expected / answer / ...) outranks a committed non-reference
-    #       such as tests/README.md read through a computed path;
+    #   (2) a committed file the verifier does not mention (read through a computed path);
     #   (3) a mentioned name that is not a committed file.
-    tier_named_committed = [bare_to_rel[n] for n in script_ref if n in bare_to_rel]
+    tier_named_committed = _ref_first([bare_to_rel[n] for n in script_ref if n in bare_to_rel])
     named_rels = set(tier_named_committed)
-    committed_only = [r for r in committed_rel if r not in named_rels]
-    tier_committed_only = [r for r in committed_only if _ref_like(r)] + [
-        r for r in committed_only if not _ref_like(r)
-    ]
+    tier_committed_only = _ref_first([r for r in committed_rel if r not in named_rels])
     tier_named_only = [n for n in script_ref if n not in bare_to_rel]
     ref_ordered: list[str] = []
     for r in tier_named_committed + tier_committed_only + tier_named_only:
@@ -672,13 +686,16 @@ def _run(
         # The verifier ran to completion: the shared outcome table maps this to a reward
         # or a no-reward. Pass the agent's exit code so a payload that never ran (exit
         # 126/127) is an error even if the verifier happened to award a reward -- the
-        # same payload-never-ran check the Harbor runner applies.
+        # same payload-never-ran check the Harbor runner applies. A bare numeric/bool
+        # reward.json is a verifier failure (Harbor's VerifierResult rejects it), an ERROR
+        # -- not a clean no-reward -- so the local verdict matches the Harbor runner's.
         outcome = classify(
             TrialSignals(
                 reward=reward,
                 reward_valid=valid,
                 verifier_ran=True,
                 agent_exit_code=agent_rc,
+                malformed_reward=reward_file_nondict_numeric(verifier_tree.reward_dir),
             )
         )
         scored = outcome == REWARD and reward is not None and reward > threshold

@@ -93,7 +93,7 @@
   "verifier_environment_mode": "shared",
   "exception_info": {
     "exception_type": "RuntimeError",
-    "exception_message": "Docker compose command failed for environment broken-build. Command: docker compose --project-name broken-build__pt9ftro__env --project-directory /work/run/bb/broken-build/environment -f /work/run/bb/broken-build/environment/docker-compose.yaml build. Return code: 1. Stdout: failed to solve: process \"/bin/sh -c pip install --no-cache-dir -r requirements.txt\" did not complete successfully: exit code: 1. Stderr: . ",
+    "exception_message": "Docker compose command failed for environment broken-build. Command: docker compose --project-name broken-build__pt9ftro__env --project-directory /work/run/bb/broken-build/environment -f /tmp/tmp3k9f1a2b/broken-build__pt9ftro__env-docker-compose-resources.json -f /usr/local/lib/python3.12/site-packages/harbor/environments/docker/docker-compose-build.yaml build. Return code: 1. Stdout: failed to solve: process \"/bin/sh -c pip install --no-cache-dir -r requirements.txt\" did not complete successfully: exit code: 1. Stderr: None. ",
     "exception_traceback": "[trimmed for fixture]",
     "occurred_at": "2026-12-09T16:52:36.111494Z",
     "policy": {

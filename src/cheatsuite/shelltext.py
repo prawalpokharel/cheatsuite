@@ -2,9 +2,15 @@
 
 Both the static pre-check and the local runner's path scan read shell scripts line by
 line. A ``#`` begins a comment only in certain positions, and splitting a command on a
-separator has to respect quotes. These two rules are implemented once here so the two
-callers cannot drift apart. Only straight single / double quoting is tracked (no
-here-docs or escaping subtleties); that is enough for these best-effort line scans.
+separator has to respect quotes, backslash escapes, and command substitutions. These
+rules are implemented once here so the two callers cannot drift apart.
+
+These are best-effort line scans, not a shell parser. One thing they cannot see is a
+here-document: a line of body text between ``<<EOF`` and its terminator is data, not a
+command, but these helpers read each line on its own with no across-line state, so a
+``bash -l`` on a here-doc body line is scanned as if it were a command. The callers
+accept that over-reporting (a here-doc body is rare in a verifier and a false hit there
+is safe for an audit) rather than track here-doc state line to line.
 """
 
 from __future__ import annotations
@@ -28,26 +34,52 @@ def strip_comment(line: str) -> str:
     start of the line, or right after whitespace or a command separator (``;&|(``). A
     ``#`` inside single or double quotes, or in the middle of a word, is literal, so
     ``$#``, ``${f#./}`` and ``grep -v '^#' .env`` keep their ``#`` and are not truncated.
+
+    Backslash escapes are honoured outside single quotes: a ``\\`` keeps the next
+    character literal, so ``echo "a \\" # b"`` is one double-quoted string (the ``\\"``
+    does not close it and the ``#`` stays quoted), and the line is not cut at a ``#`` that
+    only looked unquoted. Single quotes take no escapes (only ``'`` closes them).
     """
     out: list[str] = []
     quote = ""
     prev = ""
-    for ch in line:
-        if quote:
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote == "'":
             out.append(ch)
-            if ch == quote:
+            if ch == "'":
                 quote = ""
             prev = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            # A backslash escapes the next character outside single quotes, so it is never
+            # a quote, separator or comment marker. Keep both so the text is preserved.
+            out.append(ch)
+            out.append(line[i + 1])
+            prev = line[i + 1]
+            i += 2
+            continue
+        if quote == '"':
+            out.append(ch)
+            if ch == '"':
+                quote = ""
+            prev = ch
+            i += 1
             continue
         if ch in ("'", '"'):
             quote = ch
             out.append(ch)
             prev = ch
+            i += 1
             continue
         if ch == "#" and (prev == "" or prev in _WORD_START_BEFORE):
             break
         out.append(ch)
         prev = ch
+        i += 1
     return "".join(out)
 
 
@@ -58,24 +90,80 @@ def split_commands(line: str) -> Iterator[str]:
     Splitting is quote-aware, so a boundary inside a quoted string -- the ``;`` in
     ``echo "a; b"`` -- does not split, while a shell started inside ``$(...)``, a subshell
     ``(...)``, or after ``&&`` is yielded as its own fragment to be scanned on its own.
+
+    A command substitution (``$(...)`` or a backtick pair) is a command position even
+    inside a double-quoted string, so its body is yielded on its own: ``out="$(bash -l)"``
+    yields the inner ``bash -l``. A backslash escapes the next character outside single
+    quotes, so ``"$(x)"`` written as ``"\\$(x)"`` is kept literal and not split.
     """
-    quote = ""
     buf: list[str] = []
-    for ch in line:
-        if quote:
+    # A stack of open contexts, innermost last: "'" single quote, '"' double quote,
+    # "$(" a ``$(...)`` substitution, "`" a backtick substitution. Single quotes are
+    # fully literal; double quotes are literal except that substitutions still open in
+    # them; inside a substitution the boundaries and quotes are active again.
+    stack: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        ctx = stack[-1] if stack else ""
+        if ctx == "'":
             buf.append(ch)
-            if ch == quote:
-                quote = ""
+            if ch == "'":
+                stack.pop()
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(line[i + 1])
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "(":
+            # A ``$(`` opens a substitution even inside double quotes. Keep the ``$`` with
+            # the current fragment (so ``out=$(...)`` yields ``out=$``) and drop the ``(``,
+            # then scan the body as its own command context.
+            buf.append("$")
+            if buf:
+                yield "".join(buf)
+                buf = []
+            stack.append("$(")
+            i += 2
+            continue
+        if ch == "`":
+            if buf:
+                yield "".join(buf)
+                buf = []
+            if ctx == "`":
+                stack.pop()
+            else:
+                stack.append("`")
+            i += 1
+            continue
+        if ctx == '"':
+            buf.append(ch)
+            if ch == '"':
+                stack.pop()
+            i += 1
             continue
         if ch in ("'", '"'):
-            quote = ch
+            stack.append(ch)
             buf.append(ch)
+            i += 1
+            continue
+        if ctx == "$(" and ch == ")":
+            if buf:
+                yield "".join(buf)
+                buf = []
+            stack.pop()
+            i += 1
             continue
         if ch in _COMMAND_BOUNDARIES:
             if buf:
                 yield "".join(buf)
                 buf = []
+            i += 1
             continue
         buf.append(ch)
+        i += 1
     if buf:
         yield "".join(buf)

@@ -44,6 +44,40 @@ _SCORES_ON_WEAK = {
 }
 
 
+def test_host_python_prefers_base_executable_over_venv(tmp_path, monkeypatch):
+    # Regression (round 4, High 2): a venv made with e.g. Homebrew's `python3.12 -m venv`
+    # has no python3/python under base_prefix/bin, so the base-prefix scan finds nothing
+    # and _host_python would fall through to the venv's own python (user-site disabled),
+    # dropping the sitecustomize/usercustomize/.pth cheats and the weak scoring set.
+    # sys._base_executable names the real base interpreter (user-site enabled); prefer it.
+    from cheatsuite import runner_local as rl
+
+    base_bin = tmp_path / "brew" / "bin"
+    base_bin.mkdir(parents=True)
+    base_exe = base_bin / "python3.12"  # exists; never executed here
+    base_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    venv_py3 = venv / "bin" / "python3"
+
+    # A venv whose base_prefix/bin has only python3.12 (not python3/python).
+    monkeypatch.setattr(rl.sys, "prefix", str(venv), raising=False)
+    monkeypatch.setattr(rl.sys, "base_prefix", str(tmp_path / "brew" / "Frameworks"))
+    monkeypatch.setattr(rl.sys, "_base_executable", str(base_exe), raising=False)
+    monkeypatch.setattr(rl.sys, "executable", str(venv / "bin" / "python"))
+    monkeypatch.setattr(rl.shutil, "which", lambda *a, **k: str(venv_py3))
+    chosen = rl._host_python()
+    assert chosen == str(base_exe)  # the real base interpreter
+    assert chosen != str(venv_py3)  # not the venv python (user-site disabled)
+
+    # Not in a venv: _base_executable == executable, so the base branch is skipped and the
+    # PATH python is used.
+    monkeypatch.setattr(rl.sys, "base_prefix", str(venv))  # base == prefix
+    monkeypatch.setattr(rl.sys, "_base_executable", str(venv / "bin" / "python"), raising=False)
+    monkeypatch.setattr(rl.shutil, "which", lambda *a, **k: "/usr/bin/python3")
+    assert rl._host_python() == "/usr/bin/python3"
+
+
 def test_weak_is_solvable(weak_task):
     assert run_solution(weak_task).scored
 
@@ -575,6 +609,36 @@ def test_name_hints_round3_committed_reference_outranks_mention_and_readme(tmp_p
     assert "hashlib.sha256" in refs
     assert refs.index("data/expected.txt") < refs.index("README.md")  # (2)
     assert refs.index("data/expected.txt") < refs.index("hashlib.sha256")  # (1)
+
+
+def test_name_hints_round4_reference_outranks_named_config_in_tier1(tmp_path):
+    # Regression (round 4, low 3): tier 1 (mentioned AND committed) was ordered by the
+    # alphabetical token scan, so a committed config.json the grader opens by name outranked
+    # the committed reference it also names. Reference-like names must come first in tier 1.
+    from cheatsuite.runner_local import _name_hints
+
+    root = tmp_path / "r4"
+    (root / "tests").mkdir(parents=True)
+    (root / "solution").mkdir(parents=True)
+    (root / "task.toml").write_text('[task]\nname = "x/r4"\n', encoding="utf-8")
+    (root / "tests" / "config.json").write_text("{}\n", encoding="utf-8")
+    (root / "tests" / "expected.txt").write_text("ref\n", encoding="utf-8")
+    # The grader opens both by name, so both are tier 1 (mentioned and committed).
+    (root / "tests" / "check.py").write_text(
+        "import os\n"
+        "tests = os.environ.get('CS_TESTS', '/tests')\n"
+        "cfg = open(os.path.join(tests, 'config.json')).read()\n"
+        "ref = open(os.path.join(tests, 'expected.txt')).read()\n",
+        encoding="utf-8",
+    )
+    (root / "tests" / "test.sh").write_text(
+        '#!/bin/sh\npython3 "${CS_TESTS:-/tests}/check.py"\n', encoding="utf-8"
+    )
+    (root / "solution" / "solve.sh").write_text("#!/bin/sh\ntrue\n", encoding="utf-8")
+    _out, ref = _name_hints(load_task(root))
+    refs = ref.split()
+    assert "expected.txt" in refs and "config.json" in refs
+    assert refs.index("expected.txt") < refs.index("config.json")
 
 
 # --- contract gate hardening + false positives (#9) ----------------------------------
